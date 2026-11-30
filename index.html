@@ -100,7 +100,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 
     <!-- Face Recognition (Face ID Client-Side AI) -->
-    <script id="face-api-script" defer src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+    <script id="face-api-script" defer src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
 
     <!-- Custom Stylesheet -->
     <link rel="stylesheet" href="style.css" />
@@ -1112,7 +1112,7 @@
                                                 title="Pindai dari file gambar QR">
                                                 <i class="fa-solid fa-image"></i>
                                                 <span class="hidden sm:inline">Unggah Foto</span>
-                                                <input type="file" id="qr-file-input" accept="image/*" class="hidden"
+                                                <input type="file" id="qr-file-input" accept="image/*" class="sr-only"
                                                     onchange="handleQRImageUpload(event)" />
                                             </label>
                                         </div>
@@ -1276,7 +1276,7 @@
                                                 class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold rounded-xl cursor-pointer transition-all whitespace-nowrap">
                                                 <i class="fa-solid fa-image"></i>
                                                 <span>Dari Foto</span>
-                                                <input type="file" id="face-enroll-file" accept="image/*" class="hidden"
+                                                <input type="file" id="face-enroll-file" accept="image/*" class="sr-only"
                                                     onchange="handleFaceEnrollFromFile(event)" />
                                             </label>
                                         </div>
@@ -1287,18 +1287,18 @@
                                     </div>
 
                                     <!-- Face Camera Viewport -->
-                                    <div class="p-5 sm:p-6 flex flex-col items-center">
-                                        <div
-                                            class="relative w-full max-w-sm sm:max-w-md aspect-[4/3] sm:aspect-square rounded-2xl overflow-hidden bg-surface-950 shadow-2xl flex items-center justify-center border-2 border-surface-800">
+                                    <div class="p-4 sm:p-6 flex flex-col items-center">
+                                        <div id="face-camera-stage"
+                                            class="relative w-full max-w-sm sm:max-w-md aspect-square rounded-2xl overflow-hidden bg-surface-950 shadow-2xl flex items-center justify-center border-2 border-surface-800">
                                             <video id="face-video" autoplay muted playsinline
                                                 class="w-full h-full object-cover face-video-mirror"></video>
                                             <canvas id="face-overlay-canvas"
-                                                class="absolute inset-0 w-full h-full object-cover pointer-events-none"></canvas>
+                                                class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
 
                                             <!-- Face Guide Oval Overlay -->
                                             <div id="face-guide-overlay"
                                                 class="absolute inset-0 pointer-events-none flex items-center justify-center">
-                                                <div class="w-44 h-56 sm:w-52 sm:h-64 rounded-[50%] border-2 border-dashed border-indigo-400/50 shadow-[0_0_25px_rgba(99,102,241,0.2)]"></div>
+                                                <div class="w-40 h-52 sm:w-52 sm:h-64 rounded-[50%] border-2 border-dashed border-indigo-400/50 shadow-[0_0_25px_rgba(99,102,241,0.2)]"></div>
                                             </div>
 
                                             <!-- Model Loading Overlay -->
@@ -1349,7 +1349,7 @@
                                                 title="Cocokkan wajah dari foto">
                                                 <i class="fa-solid fa-image"></i>
                                                 <span class="hidden sm:inline">Absen Foto</span>
-                                                <input type="file" id="face-scan-file" accept="image/*" class="hidden"
+                                                <input type="file" id="face-scan-file" accept="image/*" class="sr-only"
                                                     onchange="handleFaceScanFromFile(event)" />
                                             </label>
                                         </div>
@@ -1393,7 +1393,7 @@
                                                 </p>
                                             </div>
                                         </div>
-                                        <button type="button" onclick="setFaceSubMode('enroll')"
+                                        <button type="button" onclick="setFaceSubMode('enroll', true)"
                                             class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold transition-colors">
                                             + Daftar
                                         </button>
