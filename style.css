@@ -526,5 +526,10 @@
     animation: pulseDot 2s infinite;
 }
 
+/* Face ID Video Mirroring (selfie / front camera only) */
+.face-video-mirror {
+    transform: scaleX(-1);
+}
+
 
 

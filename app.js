@@ -75,6 +75,7 @@ let currentAbsensiMode = 'manual';
 let availableCameras = [];
 let html5QrScanner = null;
 let isScannerRunning = false;
+let qrSessionToken = 0;
 let currentFacingMode = "environment"; // default kamera belakang pada mobile
 let selectedCameraId = null;
 let scanSoundEnabled = true;
@@ -86,18 +87,24 @@ let currentSelectedQRItem = null;
 
 // State untuk Face ID (Pengenalan Wajah)
 const FACE_API_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
+const FACE_API_FALLBACK_SCRIPT = 'https://unpkg.com/@vladmandic/face-api/dist/face-api.js';
 let faceModelsLoaded = false;
 let faceModelsLoadingPromise = null;
+let faceScriptLoadingPromise = null;
 let faceStream = null;
 let isFaceCameraRunning = false;
+let isFaceInferenceBusy = false;
+let faceSessionToken = 0;
+let absensiModeToken = 0;
 let faceFacingMode = 'user'; // default kamera depan untuk Face ID
 let currentFaceSubMode = 'scan'; // 'scan' | 'enroll'
 let faceDetectTimer = null;
 let faceMatcher = null;
-let lastFaceCandidateName = null;
-let faceCandidateStreak = 0;
+let faceInputCanvas = null;
+let faceCandidateStreaks = new Map();
 let faceCooldownMap = new Map();
 const FACE_COOLDOWN_MS = 5000;
+const FACE_DUPLICATE_COOLDOWN_MS = 12000;
 const FACE_MATCH_THRESHOLD = 0.48;
 
 // State untuk Mode Input Nama Caberawit (Database vs Ketik Mandiri)
@@ -1794,6 +1801,8 @@ async function handleSubmitAbsensi(event) {
     renderAttendanceTable();
     renderInputAbsensiPreviewTable();
     updateChartData();
+    renderRecentScansFeed();
+    refreshCaberawitDetailIfOpen();
 
     document.getElementById('attendance-form').reset();
     resetAbsenFormCaberawit();
@@ -1801,7 +1810,7 @@ async function handleSubmitAbsensi(event) {
 
     if (submitBtn) {
         submitBtn.disabled = false;
-        submitBtn.innerHTML = '<span>Simpan Absensi</span><i class="fa-solid fa-arrow-right text-xs group-hover:translate-x-1 transition-transform"></i>';
+        submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane text-xs"></i><span>Simpan Absensi</span>';
     }
 
     LivewireEngine.stopLoading('absensi-preview');
@@ -1865,7 +1874,9 @@ async function handleQuickSubmitAbsensi(event) {
     renderAttendanceTable();
     renderInputAbsensiPreviewTable();
     updateChartData();
+    renderRecentScansFeed();
     if (currentPage === 'rekap') filterRekapData();
+    refreshCaberawitDetailIfOpen();
 
     LivewireEngine.stopLoading('dashboard-absensi');
     LivewireEngine.stopLoading('absensi-preview');
@@ -1969,6 +1980,7 @@ async function handleUpdateAbsensi(event) {
     renderAttendanceTable();
     renderInputAbsensiPreviewTable();
     updateChartData();
+    renderRecentScansFeed();
     if (currentPage === 'rekap') filterRekapData();
     refreshCaberawitDetailIfOpen();
 
@@ -2005,8 +2017,10 @@ async function deleteAbsensi(id) {
     renderAttendanceTable();
     renderInputAbsensiPreviewTable();
     updateChartData();
+    renderRecentScansFeed();
     if (currentPage === 'rekap') filterRekapData();
     updateRekapBulkUI();
+    refreshCaberawitDetailIfOpen();
 
     showToast('Data absensi berhasil dihapus', 'success');
 }
@@ -2239,6 +2253,7 @@ async function executeDeleteSelectedKaryawan() {
     renderKaryawanTable(allKaryawanData);
     updateKaryawanDatalist();
     updateKaryawanBulkUI();
+    refreshFaceIDDataUI();
 
     closeModal('modal-confirm-bulk-delete');
     showToast(`Berhasil menghapus ${count} data karyawan!`, 'success');
@@ -2426,6 +2441,7 @@ async function handleSubmitKaryawan(event) {
         renderKaryawanTable(allKaryawanData);
         updateKaryawanDatalist();
         updateQuickQRCaberawitSelect();
+        refreshFaceIDDataUI();
 
         // Reset form & TUTUP MODAL
         document.getElementById('karyawan-form').reset();
@@ -2509,6 +2525,7 @@ async function handleUpdateKaryawan(event) {
     LivewireEngine.highlightRow(id);
     renderKaryawanTable(allKaryawanData);
     updateKaryawanDatalist();
+    refreshFaceIDDataUI();
     refreshCaberawitDetailIfOpen();
 
     closeModal('modal-edit-karyawan');
@@ -2538,6 +2555,7 @@ async function deleteKaryawan(id) {
     renderKaryawanTable(allKaryawanData);
     updateKaryawanDatalist();
     updateKaryawanBulkUI();
+    refreshFaceIDDataUI();
 
     showToast(`Karyawan ${nama} berhasil dihapus`, 'success');
 }
@@ -2576,8 +2594,9 @@ function navigateTo(page, subMode = null) {
         subMode = subMode || 'face';
     }
 
-    // Jika keluar dari halaman absensi, matikan kamera QR & Face ID agar hemat baterai
+    // Jika keluar dari halaman absensi, batalkan pending switch & matikan kamera QR & Face ID
     if (currentPage === 'absensi' && page !== 'absensi') {
+        absensiModeToken++;
         stopQRScanner();
         stopFaceIDCamera();
     }
@@ -2633,20 +2652,15 @@ function navigateTo(page, subMode = null) {
     }
 }
 
-function switchAbsensiMode(mode) {
+async function switchAbsensiMode(mode) {
     const validModes = ['manual', 'qr', 'face'];
     if (!validModes.includes(mode)) mode = 'manual';
 
-    if (currentAbsensiMode === 'qr' && mode !== 'qr') {
-        stopQRScanner();
-    }
-    if (currentAbsensiMode === 'face' && mode !== 'face') {
-        stopFaceIDCamera();
-    }
-
+    const myToken = ++absensiModeToken;
+    const prevMode = currentAbsensiMode;
     currentAbsensiMode = mode;
 
-    // Update mode selector button styles
+    // Update mode selector button styles & panel visibility immediately
     validModes.forEach(m => {
         const btn = document.getElementById(`absen-mode-btn-${m}`);
         const panel = document.getElementById(`absensi-panel-${m}`);
@@ -2663,14 +2677,31 @@ function switchAbsensiMode(mode) {
         }
     });
 
+    // Pastikan kamera mode sebelumnya dilepas sepenuhnya sebelum membuka kamera baru (mencegah hardware lock di HP)
+    if (prevMode === 'face' && mode !== 'face') {
+        stopFaceIDCamera();
+    }
+    if (prevMode === 'qr' && mode !== 'qr') {
+        await stopQRScanner();
+    }
+
+    if (myToken !== absensiModeToken || currentPage !== 'absensi') return;
+
     if (mode === 'manual') {
         renderInputAbsensiPreviewTable();
     } else if (mode === 'qr') {
-        initQRScannerPage();
+        await initQRScannerPage();
     } else if (mode === 'face') {
-        initFaceIDMode();
+        await initFaceIDMode();
     }
 }
+
+// Hentikan kamera Face ID secara aman saat tab browser disembunyikan/berpindah aplikasi
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden && isFaceCameraRunning) {
+        stopFaceIDCamera();
+    }
+});
 
 function openModal(modalId) {
     const modal = document.getElementById(modalId);
@@ -3135,6 +3166,7 @@ function formatCurrentTime() {
 // -----------------------------------------------
 
 async function initQRScannerPage() {
+    const myToken = ++qrSessionToken;
     updateLiveClock();
     if (!liveClockInterval) {
         liveClockInterval = setInterval(updateLiveClock, 1000);
@@ -3147,6 +3179,7 @@ async function initQRScannerPage() {
     try {
         if (typeof Html5Qrcode !== 'undefined') {
             const devices = await Html5Qrcode.getCameras();
+            if (myToken !== qrSessionToken || currentPage !== 'absensi' || currentAbsensiMode !== 'qr') return;
             availableCameras = devices || [];
             const selectEl = document.getElementById('select-camera-device');
             if (selectEl) {
@@ -3174,18 +3207,21 @@ async function initQRScannerPage() {
         console.warn('Deteksi kamera info:', err);
     }
 
+    if (myToken !== qrSessionToken || currentPage !== 'absensi' || currentAbsensiMode !== 'qr') return;
+
     // Jalankan kamera scanner secara otomatis jika belum berjalan
     if (!isScannerRunning) {
-        startQRScanner();
+        await startQRScanner(myToken);
     }
 }
 
-async function startQRScanner() {
+async function startQRScanner(existingToken = null) {
     if (typeof Html5Qrcode === 'undefined') {
         showToast('Library pemindai QR belum siap.', 'error');
         return;
     }
 
+    const myToken = existingToken !== null ? existingToken : ++qrSessionToken;
     const placeholder = document.getElementById('scanner-placeholder');
     const overlay = document.getElementById('scanner-overlay');
     const statusBadge = document.getElementById('scanner-status-badge');
@@ -3222,6 +3258,13 @@ async function startQRScanner() {
             onQRScanError
         );
 
+        // Jika mode sudah berpindah saat kamera masih dalam proses startup, segera hentikan kamera QR
+        if (myToken !== qrSessionToken || currentPage !== 'absensi' || currentAbsensiMode !== 'qr') {
+            try { await html5QrScanner.stop(); } catch (e) {}
+            isScannerRunning = false;
+            return;
+        }
+
         isScannerRunning = true;
         if (placeholder) placeholder.classList.add('hidden');
         if (overlay) overlay.classList.remove('hidden');
@@ -3234,6 +3277,7 @@ async function startQRScanner() {
             btnToggle.className = 'flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-rose-600 hover:bg-rose-700 active:scale-[0.98] text-white text-xs sm:text-sm font-semibold rounded-xl shadow-lg shadow-rose-500/25 transition-all';
         }
     } catch (err) {
+        if (myToken !== qrSessionToken) return;
         console.warn('Kamera scanner start warning:', err);
         isScannerRunning = false;
         if (placeholder) placeholder.classList.remove('hidden');
@@ -3250,6 +3294,7 @@ async function startQRScanner() {
 }
 
 async function stopQRScanner() {
+    qrSessionToken++;
     if (html5QrScanner && isScannerRunning) {
         try {
             await html5QrScanner.stop();
@@ -3635,6 +3680,139 @@ function renderRecentScansFeed() {
 // 17B. FACE ID ATTENDANCE SYSTEM (CLIENT-SIDE AI)
 // -----------------------------------------------
 
+/**
+ * Menormalkan descriptor wajah dari Array atau Object (Firebase RTDB) menjadi Float32Array(128) yang valid.
+ */
+function normalizeFaceDescriptor(raw) {
+    if (!raw) return null;
+    let arr = null;
+    if (Array.isArray(raw)) {
+        arr = raw;
+    } else if (typeof raw === 'object') {
+        arr = Object.keys(raw)
+            .sort((a, b) => Number(a) - Number(b))
+            .map(k => raw[k]);
+    }
+    if (!arr || arr.length !== 128) return null;
+
+    const out = new Float32Array(128);
+    for (let i = 0; i < 128; i++) {
+        const val = Number(arr[i]);
+        if (!Number.isFinite(val)) return null;
+        out[i] = val;
+    }
+    return out;
+}
+
+function hasValidFaceData(user) {
+    return !!(user && normalizeFaceDescriptor(user.faceDescriptor));
+}
+
+/**
+ * Memastikan canvas offscreen kecil tersedia agar inference AI ringan & bebas crash memori di HP.
+ */
+function getScaledVideoCanvas(video, maxDim = 320) {
+    if (!video || !video.videoWidth || !video.videoHeight) return null;
+    if (!faceInputCanvas) {
+        faceInputCanvas = document.createElement('canvas');
+    }
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const scale = Math.min(1, maxDim / Math.max(vw, vh));
+    const tw = Math.max(160, Math.round(vw * scale));
+    const th = Math.max(120, Math.round(vh * scale));
+
+    if (faceInputCanvas.width !== tw || faceInputCanvas.height !== th) {
+        faceInputCanvas.width = tw;
+        faceInputCanvas.height = th;
+    }
+    const ctx = faceInputCanvas.getContext('2d', { willReadFrequently: false });
+    ctx.drawImage(video, 0, 0, tw, th);
+    return { canvas: faceInputCanvas, scaleX: vw / tw, scaleY: vh / th };
+}
+
+/**
+ * Memuat file gambar dari galeri/kamera HP dan mengecilkannya (max 640px) agar tidak menyebabkan crash WebGL/OOM.
+ */
+async function loadResizedImageCanvas(file, maxDim = 640) {
+    const url = URL.createObjectURL(file);
+    try {
+        const img = await new Promise((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('Gambar tidak valid atau rusak'));
+            el.src = url;
+        });
+
+        const iw = img.naturalWidth || img.width;
+        const ih = img.naturalHeight || img.height;
+        if (!iw || !ih) throw new Error('Dimensi gambar kosong');
+
+        const scale = Math.min(1, maxDim / Math.max(iw, ih));
+        const cw = Math.max(1, Math.round(iw * scale));
+        const ch = Math.max(1, Math.round(ih * scale));
+
+        const c = document.createElement('canvas');
+        c.width = cw;
+        c.height = ch;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(img, 0, 0, cw, ch);
+        return c;
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+async function ensureFaceApiScriptLoaded() {
+    if (typeof faceapi !== 'undefined') return true;
+    if (faceScriptLoadingPromise) return faceScriptLoadingPromise;
+
+    faceScriptLoadingPromise = new Promise((resolve) => {
+        const existing = document.getElementById('face-api-script');
+        let settled = false;
+        const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            if (!ok) faceScriptLoadingPromise = null;
+            resolve(ok);
+        };
+
+        const injectFallback = () => {
+            if (typeof faceapi !== 'undefined') {
+                finish(true);
+                return;
+            }
+            const fb = document.createElement('script');
+            fb.src = FACE_API_FALLBACK_SCRIPT;
+            fb.async = true;
+            fb.onload = () => finish(typeof faceapi !== 'undefined');
+            fb.onerror = () => finish(false);
+            document.head.appendChild(fb);
+        };
+
+        const waitTimer = setTimeout(() => {
+            if (typeof faceapi !== 'undefined') finish(true);
+            else injectFallback();
+        }, 7000);
+
+        if (existing) {
+            existing.addEventListener('load', () => {
+                clearTimeout(waitTimer);
+                finish(typeof faceapi !== 'undefined');
+            }, { once: true });
+            existing.addEventListener('error', () => {
+                clearTimeout(waitTimer);
+                injectFallback();
+            }, { once: true });
+        } else {
+            clearTimeout(waitTimer);
+            injectFallback();
+        }
+    });
+
+    return faceScriptLoadingPromise;
+}
+
 async function initFaceIDMode() {
     updateLiveClock();
     if (!liveClockInterval) {
@@ -3660,7 +3838,7 @@ function updateFaceEnrollSelect() {
     const prev = select.value;
     select.innerHTML = '<option value="">-- Pilih Caberawit --</option>';
     allKaryawanData.forEach(item => {
-        const hasFace = Array.isArray(item.faceDescriptor) && item.faceDescriptor.length === 128;
+        const hasFace = hasValidFaceData(item);
         const opt = document.createElement('option');
         opt.value = item.id;
         opt.textContent = `${item.nama} (${item.jabatan || 'Caberawit'})${hasFace ? ' ✓ Terdaftar' : ''}`;
@@ -3676,7 +3854,7 @@ function renderFaceRegisteredList() {
     const countEl = document.getElementById('face-registered-count');
     if (!listEl) return;
 
-    const registeredUsers = allKaryawanData.filter(k => Array.isArray(k.faceDescriptor) && k.faceDescriptor.length === 128);
+    const registeredUsers = allKaryawanData.filter(hasValidFaceData);
     if (countEl) countEl.textContent = `${registeredUsers.length} / ${allKaryawanData.length}`;
 
     const q = (document.getElementById('face-list-search')?.value || '').toLowerCase().trim();
@@ -3690,7 +3868,7 @@ function renderFaceRegisteredList() {
     }
 
     listEl.innerHTML = filtered.map(k => {
-        const hasFace = Array.isArray(k.faceDescriptor) && k.faceDescriptor.length === 128;
+        const hasFace = hasValidFaceData(k);
         const avatarHtml = k.faceThumb
             ? `<img src="${k.faceThumb}" alt="${escapeHtml(k.nama)}" class="w-8 h-8 rounded-full object-cover border border-indigo-200 shrink-0" />`
             : `<div class="w-8 h-8 rounded-full ${hasFace ? 'bg-indigo-100 text-indigo-700' : 'bg-surface-100 text-surface-500'} flex items-center justify-center text-xs font-bold shrink-0">${getInitials(k.nama)}</div>`;
@@ -3753,13 +3931,17 @@ function setFaceSubMode(subMode) {
         else enrollBar.classList.add('hidden');
     }
 
-    lastFaceCandidateName = null;
-    faceCandidateStreak = 0;
+    faceCandidateStreaks.clear();
+
+    const statusBadge = document.getElementById('face-status-badge');
+    if (statusBadge && isFaceCameraRunning) {
+        statusBadge.textContent = currentFaceSubMode === 'enroll' ? 'Siap Rekam Wajah' : 'Mendeteksi Wajah...';
+    }
 
     if (currentFaceSubMode === 'enroll') {
         updateFaceFeedback('default', 'Mode Pendaftaran Wajah', 'Pilih nama caberawit di atas, arahkan wajah ke kamera, lalu klik "Rekam & Simpan Wajah".');
     } else {
-        const regCount = allKaryawanData.filter(k => Array.isArray(k.faceDescriptor) && k.faceDescriptor.length === 128).length;
+        const regCount = allKaryawanData.filter(hasValidFaceData).length;
         if (regCount === 0) {
             updateFaceFeedback('warning', 'Belum Ada Wajah Terdaftar', 'Silakan buka tab "Daftar Wajah" terlebih dahulu untuk mendaftarkan wajah caberawit.', 'Perlu Daftar');
         } else {
@@ -3770,10 +3952,6 @@ function setFaceSubMode(subMode) {
 
 async function ensureFaceApiModels() {
     if (faceModelsLoaded) return true;
-    if (typeof faceapi === 'undefined') {
-        showToast('Library AI Face ID sedang dimuat atau tidak tersedia.', 'error');
-        return false;
-    }
     if (faceModelsLoadingPromise) return faceModelsLoadingPromise;
 
     const loadingEl = document.getElementById('face-model-loading');
@@ -3786,6 +3964,24 @@ async function ensureFaceApiModels() {
 
     faceModelsLoadingPromise = (async () => {
         try {
+            const scriptReady = await ensureFaceApiScriptLoaded();
+            if (!scriptReady || typeof faceapi === 'undefined') {
+                showToast('Library AI Face ID gagal dimuat. Periksa koneksi internet Anda.', 'error');
+                faceModelsLoadingPromise = null;
+                return false;
+            }
+
+            // Coba atur backend TFJS dengan aman agar WebGL tidak crash di perangkat low-end
+            if (faceapi.tf && typeof faceapi.tf.ready === 'function') {
+                try {
+                    await faceapi.tf.ready();
+                } catch (e) {
+                    if (typeof faceapi.tf.setBackend === 'function') {
+                        await faceapi.tf.setBackend('cpu').catch(() => {});
+                    }
+                }
+            }
+
             await Promise.all([
                 faceapi.nets.tinyFaceDetector.loadFromUri(FACE_API_MODEL_URL),
                 faceapi.nets.faceLandmark68TinyNet.loadFromUri(FACE_API_MODEL_URL),
@@ -3814,20 +4010,48 @@ function rebuildFaceMatcher() {
     }
     const labeled = [];
     allKaryawanData.forEach(k => {
-        if (Array.isArray(k.faceDescriptor) && k.faceDescriptor.length === 128) {
+        if (!k || !k.id) return;
+        const desc = normalizeFaceDescriptor(k.faceDescriptor);
+        if (desc) {
             try {
-                const desc = new Float32Array(k.faceDescriptor);
-                labeled.push(new faceapi.LabeledFaceDescriptors(k.id, [desc]));
+                labeled.push(new faceapi.LabeledFaceDescriptors(String(k.id), [desc]));
             } catch (e) {}
         }
     });
     faceMatcher = labeled.length > 0 ? new faceapi.FaceMatcher(labeled, FACE_MATCH_THRESHOLD) : null;
 }
 
+function updateFaceVideoMirrorClass() {
+    const video = document.getElementById('face-video');
+    if (!video) return;
+    if (faceFacingMode === 'user') {
+        video.classList.add('face-video-mirror');
+    } else {
+        video.classList.remove('face-video-mirror');
+    }
+}
+
 async function startFaceIDCamera() {
+    const myToken = ++faceSessionToken;
+
+    const placeholder = document.getElementById('face-placeholder');
+    const statusBadge = document.getElementById('face-status-badge');
+    const toggleBtn = document.getElementById('btn-toggle-face-camera');
+    const video = document.getElementById('face-video');
+
+    if (!video || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showToast('Kamera tidak didukung di browser ini. Gunakan fitur Absen Foto.', 'warning');
+        return;
+    }
+
+    // Matikan stream sebelumnya (tanpa membatalkan token kita)
+    stopFaceIDStreamOnly();
+
     const modelsOk = await ensureFaceApiModels();
+    if (myToken !== faceSessionToken || currentPage !== 'absensi' || currentAbsensiMode !== 'face') {
+        return;
+    }
     if (!modelsOk) {
-        const statusBadge = document.getElementById('face-status-badge');
         if (statusBadge) {
             statusBadge.textContent = 'Model AI Gagal Dimuat';
             statusBadge.className = 'text-xs font-semibold text-rose-600';
@@ -3835,31 +4059,36 @@ async function startFaceIDCamera() {
         return;
     }
 
-    const video = document.getElementById('face-video');
-    const placeholder = document.getElementById('face-placeholder');
-    const statusBadge = document.getElementById('face-status-badge');
-    const toggleBtn = document.getElementById('btn-toggle-face-camera');
-
-    if (!video || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        showToast('Kamera tidak didukung di browser ini. Gunakan fitur Unggah/Absen Foto.', 'warning');
-        return;
-    }
-
+    let acquiredStream = null;
     try {
-        stopFaceIDCamera(false);
         if (statusBadge) {
             statusBadge.textContent = 'Mengaktifkan kamera...';
             statusBadge.className = 'text-xs font-semibold text-blue-600 animate-pulse';
         }
 
-        faceStream = await navigator.mediaDevices.getUserMedia({
+        acquiredStream = await navigator.mediaDevices.getUserMedia({
             video: { facingMode: faceFacingMode, width: { ideal: 640 }, height: { ideal: 480 } },
             audio: false
         });
+
+        // Cek apakah sesi sudah dibatalkan/berpindah mode saat menunggu izin kamera
+        if (myToken !== faceSessionToken || currentPage !== 'absensi' || currentAbsensiMode !== 'face') {
+            acquiredStream.getTracks().forEach(t => t.stop());
+            return;
+        }
+
+        faceStream = acquiredStream;
+        updateFaceVideoMirrorClass();
         video.srcObject = faceStream;
         await video.play();
 
+        if (myToken !== faceSessionToken || currentPage !== 'absensi' || currentAbsensiMode !== 'face') {
+            stopFaceIDCamera();
+            return;
+        }
+
         isFaceCameraRunning = true;
+        faceCandidateStreaks.clear();
         if (placeholder) placeholder.classList.add('hidden');
         if (statusBadge) {
             statusBadge.textContent = currentFaceSubMode === 'enroll' ? 'Siap Rekam Wajah' : 'Mendeteksi Wajah...';
@@ -3870,20 +4099,24 @@ async function startFaceIDCamera() {
             toggleBtn.className = 'flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-rose-600 hover:bg-rose-700 active:scale-[0.98] text-white text-xs sm:text-sm font-semibold rounded-xl shadow-lg shadow-rose-500/25 transition-all';
         }
 
-        scheduleFaceDetectionLoop();
+        scheduleFaceDetectionLoop(myToken);
     } catch (err) {
+        if (acquiredStream) {
+            try { acquiredStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+        }
+        if (myToken !== faceSessionToken) return;
         console.warn('Kamera Face ID error:', err);
         isFaceCameraRunning = false;
         if (placeholder) placeholder.classList.remove('hidden');
         if (statusBadge) {
-            statusBadge.textContent = 'Izin Kamera Ditolak / Tidak Tersedia';
+            statusBadge.textContent = 'Kamera Tidak Aktif / Butuh Izin';
             statusBadge.className = 'text-xs font-semibold text-surface-400';
         }
         showToast('Tidak dapat membuka kamera Face ID. Pastikan izin kamera diberikan.', 'warning');
     }
 }
 
-function stopFaceIDCamera(updateUi = true) {
+function stopFaceIDStreamOnly() {
     if (faceDetectTimer) {
         clearTimeout(faceDetectTimer);
         faceDetectTimer = null;
@@ -3895,15 +4128,22 @@ function stopFaceIDCamera(updateUi = true) {
         faceStream = null;
     }
     const video = document.getElementById('face-video');
-    if (video) video.srcObject = null;
-
+    if (video) {
+        try { video.pause(); } catch (e) {}
+        video.srcObject = null;
+    }
     const canvas = document.getElementById('face-overlay-canvas');
     if (canvas) {
         const ctx = canvas.getContext('2d');
         if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
-
     isFaceCameraRunning = false;
+    faceCandidateStreaks.clear();
+}
+
+function stopFaceIDCamera(updateUi = true) {
+    faceSessionToken++;
+    stopFaceIDStreamOnly();
 
     if (updateUi) {
         const placeholder = document.getElementById('face-placeholder');
@@ -3931,60 +4171,76 @@ async function toggleFaceIDCamera() {
 
 async function switchFaceCameraFacing() {
     faceFacingMode = faceFacingMode === 'user' ? 'environment' : 'user';
+    updateFaceVideoMirrorClass();
     if (isFaceCameraRunning) {
         await startFaceIDCamera();
     }
     showToast(`Kamera Face ID beralih ke lensa ${faceFacingMode === 'user' ? 'Depan' : 'Belakang'}.`, 'info');
 }
 
-function scheduleFaceDetectionLoop() {
-    if (!isFaceCameraRunning) return;
+function scheduleFaceDetectionLoop(sessionToken) {
+    if (!isFaceCameraRunning || sessionToken !== faceSessionToken) return;
+    if (faceDetectTimer) clearTimeout(faceDetectTimer);
+    const delay = currentFaceSubMode === 'enroll' ? 380 : 320;
     faceDetectTimer = setTimeout(async () => {
-        await runFaceDetectionFrame();
-        if (isFaceCameraRunning) scheduleFaceDetectionLoop();
-    }, 260);
+        if (!isFaceCameraRunning || sessionToken !== faceSessionToken) return;
+        await runFaceDetectionFrame(sessionToken);
+        if (isFaceCameraRunning && sessionToken === faceSessionToken) {
+            scheduleFaceDetectionLoop(sessionToken);
+        }
+    }, delay);
 }
 
-async function runFaceDetectionFrame() {
-    if (!isFaceCameraRunning || !faceModelsLoaded || typeof faceapi === 'undefined') return;
+async function runFaceDetectionFrame(sessionToken) {
+    if (!isFaceCameraRunning || sessionToken !== faceSessionToken || document.hidden) return;
+    if (!faceModelsLoaded || typeof faceapi === 'undefined' || isFaceInferenceBusy) return;
+
     const video = document.getElementById('face-video');
     const canvas = document.getElementById('face-overlay-canvas');
-    if (!video || !canvas || video.readyState < 2 || !video.videoWidth) return;
+    if (!video || !canvas || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
 
-    const displaySize = { width: video.videoWidth, height: video.videoHeight };
-    if (canvas.width !== displaySize.width || canvas.height !== displaySize.height) {
-        canvas.width = displaySize.width;
-        canvas.height = displaySize.height;
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
     }
 
     const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const scaled = getScaledVideoCanvas(video, 320);
+    if (!scaled) return;
 
+    isFaceInferenceBusy = true;
     try {
-        const detectorOptions = new faceapi.TinyFaceDetectorOptions({ inputSize: 256, scoreThreshold: 0.52 });
+        const detectorOptions = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.52 });
 
         if (currentFaceSubMode === 'enroll') {
-            const det = await faceapi.detectSingleFace(video, detectorOptions).withFaceLandmarks(true);
+            const det = await faceapi.detectSingleFace(scaled.canvas, detectorOptions).withFaceLandmarks(true);
+            if (!isFaceCameraRunning || sessionToken !== faceSessionToken) return;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
             if (det) {
-                const box = det.detection.box;
+                const box = scaleAndMirrorFaceBox(det.detection.box, scaled.scaleX, scaled.scaleY, canvas.width);
                 drawFaceBox(ctx, box, 'Wajah Terdeteksi — Siap Rekam', '#6366f1');
             }
             return;
         }
 
         const results = await faceapi
-            .detectAllFaces(video, detectorOptions)
+            .detectAllFaces(scaled.canvas, detectorOptions)
             .withFaceLandmarks(true)
             .withFaceDescriptors();
 
+        if (!isFaceCameraRunning || sessionToken !== faceSessionToken) return;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
         if (!results || results.length === 0) {
-            lastFaceCandidateName = null;
-            faceCandidateStreak = 0;
+            faceCandidateStreaks.clear();
             return;
         }
 
+        const today = formatDateISO(new Date());
+        const seenMatchedIds = new Set();
+
         for (const res of results) {
-            const box = res.detection.box;
+            const box = scaleAndMirrorFaceBox(res.detection.box, scaled.scaleX, scaled.scaleY, canvas.width);
             if (!faceMatcher) {
                 drawFaceBox(ctx, box, 'Belum Ada Data Wajah', '#f59e0b');
                 continue;
@@ -3992,59 +4248,86 @@ async function runFaceDetectionFrame() {
 
             const bestMatch = faceMatcher.findBestMatch(res.descriptor);
             if (bestMatch && bestMatch.label !== 'unknown') {
-                const user = allKaryawanData.find(k => k.id === bestMatch.label);
+                const user = allKaryawanData.find(k => String(k.id) === bestMatch.label);
                 if (!user) continue;
-                const confidence = Math.max(0, Math.min(99, Math.round((1 - bestMatch.distance) * 100)));
-                drawFaceBox(ctx, box, `${user.nama} (${confidence}%)`, '#10b981');
+                seenMatchedIds.add(user.id);
 
-                if (lastFaceCandidateName === user.id) {
-                    faceCandidateStreak++;
+                const confidence = Math.max(0, Math.min(99, Math.round((1 - bestMatch.distance) * 100)));
+                const alreadyToday = allAbsensiData.some(item =>
+                    (item.nama || '').trim().toLowerCase() === (user.nama || '').trim().toLowerCase() &&
+                    item.tanggal === today
+                );
+
+                if (alreadyToday) {
+                    drawFaceBox(ctx, box, `✓ ${user.nama} (Sudah Hadir)`, '#0d9488');
                 } else {
-                    lastFaceCandidateName = user.id;
-                    faceCandidateStreak = 1;
+                    drawFaceBox(ctx, box, `${user.nama} (${confidence}%)`, '#10b981');
                 }
 
-                // Konfirmasi 2 frame berturut-turut agar tidak salah deteksi
-                if (faceCandidateStreak >= 2) {
+                const prevStreak = faceCandidateStreaks.get(user.id) || 0;
+                const nextStreak = prevStreak + 1;
+                faceCandidateStreaks.set(user.id, nextStreak);
+
+                // Konfirmasi 2 frame berturut-turut untuk user yang sama agar akurat
+                if (nextStreak >= 2) {
                     const lastTime = faceCooldownMap.get(user.id) || 0;
                     const now = Date.now();
-                    if ((now - lastTime) >= FACE_COOLDOWN_MS) {
+                    const requiredCooldown = alreadyToday ? FACE_DUPLICATE_COOLDOWN_MS : FACE_COOLDOWN_MS;
+                    if ((now - lastTime) >= requiredCooldown) {
                         faceCooldownMap.set(user.id, now);
-                        faceCandidateStreak = 0;
+                        faceCandidateStreaks.set(user.id, 0);
                         await processFaceAttendance(user, confidence);
                     }
                 }
             } else {
-                lastFaceCandidateName = null;
-                faceCandidateStreak = 0;
                 drawFaceBox(ctx, box, 'Wajah Tidak Dikenal', '#ef4444');
+            }
+        }
+
+        // Bersihkan streak user yang sudah keluar dari frame
+        for (const key of faceCandidateStreaks.keys()) {
+            if (!seenMatchedIds.has(key)) {
+                faceCandidateStreaks.delete(key);
             }
         }
     } catch (err) {
         console.warn('Face detection frame warning:', err);
+    } finally {
+        isFaceInferenceBusy = false;
     }
 }
 
+function scaleAndMirrorFaceBox(box, scaleX, scaleY, canvasWidth) {
+    const w = box.width * scaleX;
+    const h = box.height * scaleY;
+    const rawX = box.x * scaleX;
+    const y = box.y * scaleY;
+    const x = (faceFacingMode === 'user') ? (canvasWidth - rawX - w) : rawX;
+    return { x, y, width: w, height: h };
+}
+
 function drawFaceBox(ctx, box, label, color) {
+    ctx.save();
     ctx.strokeStyle = color;
     ctx.lineWidth = 3;
     ctx.strokeRect(box.x, box.y, box.width, box.height);
 
     ctx.font = 'bold 13px Inter, sans-serif';
     const textWidth = ctx.measureText(label).width;
+    const pillW = textWidth + 14;
+    const labelX = Math.max(4, Math.min(ctx.canvas.width - pillW - 4, box.x));
     const labelY = Math.max(24, box.y - 6);
     ctx.fillStyle = color;
-    ctx.fillRect(box.x, labelY - 20, textWidth + 14, 22);
+    ctx.fillRect(labelX, labelY - 20, pillW, 22);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(label, box.x + 7, labelY - 5);
+    ctx.fillText(label, labelX + 7, labelY - 5);
+    ctx.restore();
 }
 
 async function processFaceAttendance(user, confidence) {
     const res = await recordAutoAttendance(user.nama, user.jabatan, `Absensi via Face ID (${confidence}%)`, user.id);
     if (res.duplicate) {
-        playScanBeep('warning');
-        updateFaceFeedback('warning', `${user.nama} Sudah Hadir`, `Wajah cocok (${confidence}%), sudah tercatat hadir pada ${res.today}.`, 'Duplikat');
-        showToast(`⚠️ ${user.nama} sudah tercatat hadir hari ini!`, 'warning');
+        updateFaceFeedback('warning', `${user.nama} Sudah Hadir`, `Wajah terverifikasi (${confidence}%), sudah tercatat hadir pada ${res.today}.`, 'Sudah Hadir');
         return;
     }
 
@@ -4055,17 +4338,21 @@ async function processFaceAttendance(user, confidence) {
 
 function createFaceThumbnailFromSource(sourceEl, box) {
     try {
+        const srcW = sourceEl.videoWidth || sourceEl.width;
+        const srcH = sourceEl.videoHeight || sourceEl.height;
+        if (!srcW || !srcH || !box || box.width <= 0 || box.height <= 0) return '';
+
         const c = document.createElement('canvas');
         c.width = 96;
         c.height = 96;
         const ctx = c.getContext('2d');
         const pad = box.width * 0.2;
-        const sx = Math.max(0, box.x - pad);
-        const sy = Math.max(0, box.y - pad);
-        const sw = Math.min((sourceEl.videoWidth || sourceEl.width) - sx, box.width + pad * 2);
-        const sh = Math.min((sourceEl.videoHeight || sourceEl.height) - sy, box.height + pad * 2);
+        const sx = Math.max(0, Math.floor(box.x - pad));
+        const sy = Math.max(0, Math.floor(box.y - pad));
+        const sw = Math.max(1, Math.min(srcW - sx, Math.round(box.width + pad * 2)));
+        const sh = Math.max(1, Math.min(srcH - sy, Math.round(box.height + pad * 2)));
         ctx.drawImage(sourceEl, sx, sy, sw, sh, 0, 0, 96, 96);
-        return c.toDataURL('image/jpeg', 0.7);
+        return c.toDataURL('image/jpeg', 0.72);
     } catch (e) {
         return '';
     }
@@ -4096,6 +4383,13 @@ async function saveFaceDescriptorForUser(userId, descriptorArray, thumbDataUrl) 
     refreshCaberawitDetailIfOpen();
 }
 
+async function waitForFaceInferenceIdle(maxWaitMs = 2000) {
+    const start = Date.now();
+    while (isFaceInferenceBusy && (Date.now() - start) < maxWaitMs) {
+        await new Promise(r => setTimeout(r, 40));
+    }
+}
+
 async function captureAndEnrollFace() {
     const userId = document.getElementById('face-enroll-select')?.value;
     if (!userId) {
@@ -4107,7 +4401,7 @@ async function captureAndEnrollFace() {
     if (!modelsOk) return;
 
     const video = document.getElementById('face-video');
-    if (!isFaceCameraRunning || !video || video.readyState < 2) {
+    if (!isFaceCameraRunning || !video || video.readyState < 2 || !video.videoWidth) {
         showToast('Aktifkan kamera terlebih dahulu atau gunakan tombol "Dari Foto".', 'warning');
         return;
     }
@@ -4118,9 +4412,18 @@ async function captureAndEnrollFace() {
         btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>Memproses...</span>';
     }
 
+    await waitForFaceInferenceIdle();
+    isFaceInferenceBusy = true;
+
     try {
+        const scaled = getScaledVideoCanvas(video, 480);
+        if (!scaled) {
+            showToast('Frame kamera belum siap. Coba lagi.', 'warning');
+            return;
+        }
+
         const det = await faceapi
-            .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 }))
+            .detectSingleFace(scaled.canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.48 }))
             .withFaceLandmarks(true)
             .withFaceDescriptor();
 
@@ -4132,7 +4435,7 @@ async function captureAndEnrollFace() {
 
         const user = allKaryawanData.find(k => k.id === userId);
         const descriptorArray = Array.from(det.descriptor);
-        const thumb = createFaceThumbnailFromSource(video, det.detection.box);
+        const thumb = createFaceThumbnailFromSource(scaled.canvas, det.detection.box);
 
         await saveFaceDescriptorForUser(userId, descriptorArray, thumb);
 
@@ -4144,6 +4447,7 @@ async function captureAndEnrollFace() {
         console.error('Enroll face error:', err);
         showToast('Terjadi kesalahan saat merekam wajah.', 'error');
     } finally {
+        isFaceInferenceBusy = false;
         if (btn) {
             btn.disabled = false;
             btn.innerHTML = '<i class="fa-solid fa-camera"></i><span>Rekam & Simpan Wajah</span>';
@@ -4168,24 +4472,26 @@ async function handleFaceEnrollFromFile(event) {
         return;
     }
 
+    await waitForFaceInferenceIdle();
+    isFaceInferenceBusy = true;
+
     try {
         showToast('Menganalisis wajah dari foto...', 'info');
-        const img = await faceapi.bufferToImage(file);
+        const imgCanvas = await loadResizedImageCanvas(file, 640);
         const det = await faceapi
-            .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.45 }))
+            .detectSingleFace(imgCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.42 }))
             .withFaceLandmarks(true)
             .withFaceDescriptor();
 
         if (!det) {
             playScanBeep('warning');
             showToast('Wajah tidak ditemukan di foto tersebut. Gunakan foto close-up yang jelas.', 'warning');
-            event.target.value = '';
             return;
         }
 
         const user = allKaryawanData.find(k => k.id === userId);
         const descriptorArray = Array.from(det.descriptor);
-        const thumb = createFaceThumbnailFromSource(img, det.detection.box);
+        const thumb = createFaceThumbnailFromSource(imgCanvas, det.detection.box);
         await saveFaceDescriptorForUser(userId, descriptorArray, thumb);
 
         playScanBeep('success');
@@ -4196,6 +4502,7 @@ async function handleFaceEnrollFromFile(event) {
         console.error('Enroll from file error:', err);
         showToast('Gagal memproses foto wajah.', 'error');
     } finally {
+        isFaceInferenceBusy = false;
         event.target.value = '';
     }
 }
@@ -4217,24 +4524,26 @@ async function handleFaceScanFromFile(event) {
         return;
     }
 
+    await waitForFaceInferenceIdle();
+    isFaceInferenceBusy = true;
+
     try {
         showToast('Mencocokkan wajah pada foto...', 'info');
-        const img = await faceapi.bufferToImage(file);
+        const imgCanvas = await loadResizedImageCanvas(file, 640);
         const det = await faceapi
-            .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.45 }))
+            .detectSingleFace(imgCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.42 }))
             .withFaceLandmarks(true)
             .withFaceDescriptor();
 
         if (!det) {
             playScanBeep('warning');
             updateFaceFeedback('warning', 'Wajah Tidak Terbaca', 'Foto tidak menampilkan wajah dengan jelas.', 'Gagal');
-            event.target.value = '';
             return;
         }
 
         const bestMatch = faceMatcher.findBestMatch(det.descriptor);
         if (bestMatch && bestMatch.label !== 'unknown') {
-            const user = allKaryawanData.find(k => k.id === bestMatch.label);
+            const user = allKaryawanData.find(k => String(k.id) === bestMatch.label);
             if (user) {
                 const confidence = Math.max(0, Math.min(99, Math.round((1 - bestMatch.distance) * 100)));
                 await processFaceAttendance(user, confidence);
@@ -4248,6 +4557,7 @@ async function handleFaceScanFromFile(event) {
         console.error('Scan from file error:', err);
         showToast('Gagal menganalisis foto wajah.', 'error');
     } finally {
+        isFaceInferenceBusy = false;
         event.target.value = '';
     }
 }
@@ -6172,7 +6482,7 @@ function renderCurrentCaberawitDetail() {
     const btnEdit = document.getElementById('detail-btn-edit');
     const btnEditBio = document.getElementById('detail-btn-edit-bio');
     const btnAddRaport = document.getElementById('detail-btn-add-raport');
-    const hasFace = Array.isArray(user.faceDescriptor) && user.faceDescriptor.length === 128;
+    const hasFace = hasValidFaceData(user);
     if (btnFace) {
         btnFace.onclick = () => openFaceEnrollForUser(user.id);
         btnFace.className = hasFace
