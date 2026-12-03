@@ -1902,11 +1902,19 @@
                                     <p class="text-[11px] text-surface-400">Status raport dan catatan kekurangan materi sebagai bahan evaluasi</p>
                                 </div>
                             </div>
-                            <button type="button" id="detail-btn-add-raport"
-                                class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold shadow-md shadow-violet-500/20 transition-all active:scale-95">
-                                <i class="fa-solid fa-plus text-[10px]"></i>
-                                <span>Buat Raport</span>
-                            </button>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <button type="button" id="detail-btn-share-raport"
+                                    class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 text-xs font-semibold transition-all active:scale-95"
+                                    title="Salin link raport privat khusus santri ini">
+                                    <i class="fa-solid fa-shield-halved text-[10px]"></i>
+                                    <span>Link Privat</span>
+                                </button>
+                                <button type="button" id="detail-btn-add-raport"
+                                    class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold shadow-md shadow-violet-500/20 transition-all active:scale-95">
+                                    <i class="fa-solid fa-plus text-[10px]"></i>
+                                    <span>Buat Raport</span>
+                                </button>
+                            </div>
                         </div>
 
                         <div id="detail-raport-list" class="space-y-3">
@@ -2386,26 +2394,36 @@
                                 </button>
                             </div>
                             <div
-                                class="flex items-center gap-3 p-3 bg-gradient-to-r from-violet-50/80 to-indigo-50/50 rounded-xl border border-violet-200/60">
-                                <div
-                                    class="w-9 h-9 rounded-lg bg-violet-100 text-violet-600 flex items-center justify-center flex-shrink-0">
-                                    <i class="fa-solid fa-link text-sm"></i>
+                                class="flex flex-col lg:flex-row lg:items-center gap-3 p-3.5 bg-gradient-to-r from-violet-50/90 to-emerald-50/40 rounded-xl border border-violet-200/70">
+                                <div class="flex items-center gap-3 flex-1 min-w-0">
+                                    <div
+                                        class="w-9 h-9 rounded-lg bg-violet-100 text-violet-700 flex items-center justify-center flex-shrink-0">
+                                        <i class="fa-solid fa-shield-halved text-sm"></i>
+                                    </div>
+                                    <div class="min-w-0">
+                                        <div class="flex flex-wrap items-center gap-1.5">
+                                            <p class="text-[11px] sm:text-xs font-bold text-violet-900">Link Raport Privat Per Murid</p>
+                                            <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-emerald-100 text-emerald-700 border border-emerald-200/70">
+                                                <i class="fa-solid fa-lock text-[8px] mr-0.5"></i>Privasi Aktif
+                                            </span>
+                                        </div>
+                                        <p class="text-[10px] text-violet-700/75 truncate sm:whitespace-normal">Pilih nama murid untuk menyalin tautan khusus bertoken. Penerima link hanya bisa melihat raportnya sendiri.</p>
+                                    </div>
                                 </div>
-                                <div class="flex-1 min-w-0">
-                                    <p class="text-[11px] sm:text-xs font-semibold text-violet-800">Link Akses Orang Tua
-                                    </p>
-                                    <p class="text-[10px] text-violet-600/70 truncate">Bagikan link raport.html kepada
-                                        wali murid untuk melihat raport anak mereka</p>
-                                </div>
-                                <div class="flex items-center gap-1.5 shrink-0">
-                                    <button onclick="copyRaportLink()"
+                                <div class="flex flex-wrap sm:flex-nowrap items-center gap-1.5 shrink-0">
+                                    <select id="raport-share-student-select"
+                                        class="w-full sm:w-52 px-2.5 py-1.5 bg-white border border-violet-200 rounded-lg text-[11px] font-medium text-surface-700 focus:ring-2 focus:ring-violet-500/30 focus:border-violet-500">
+                                        <option value="">— Pilih Murid —</option>
+                                    </select>
+                                    <button type="button" onclick="copySelectedStudentRaportLink()"
                                         class="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-violet-50 text-violet-700 text-[10px] sm:text-[11px] font-semibold rounded-lg border border-violet-200 transition-all active:scale-95 whitespace-nowrap">
-                                        <i class="fa-solid fa-copy text-[10px]"></i> Salin Link
+                                        <i class="fa-solid fa-copy text-[10px]"></i> Salin Link Privat
                                     </button>
-                                    <a href="raport.html" target="_blank"
-                                        class="inline-flex items-center gap-1 px-2.5 py-1.5 bg-violet-600 hover:bg-violet-700 text-white text-[10px] sm:text-[11px] font-semibold rounded-lg shadow-sm shadow-violet-500/20 transition-all active:scale-95 whitespace-nowrap">
-                                        <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i> Buka Portal
-                                    </a>
+                                    <button type="button" onclick="openSelectedStudentRaportPreview()"
+                                        class="inline-flex items-center gap-1 px-2.5 py-1.5 bg-violet-600 hover:bg-violet-700 text-white text-[10px] sm:text-[11px] font-semibold rounded-lg shadow-sm shadow-violet-500/20 transition-all active:scale-95 whitespace-nowrap"
+                                        title="Buka pratinjau link privat murid terpilih">
+                                        <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i> Buka Link
+                                    </button>
                                 </div>
                             </div>
                         </div>
@@ -3844,8 +3862,9 @@ Storage    : absensi-4d9c8.firebasestorage.app</code></pre>
                                 sebagai PDF.</li>
                             <li><b>Kirim ke WA Orang Tua:</b> Klik tombol hijau WhatsApp untuk mengirim ringkasan raport
                                 santri langsung ke nomor WA orang tua murid.</li>
-                            <li><b>Portal Mandiri:</b> Orang tua dapat melihat raport secara langsung via link portal
-                                (<code>raport.html</code>).</li>
+                            <li><b>Portal Privat Wali Murid:</b> Setiap santri memiliki tautan privat bertoken acak
+                                (<code>raport.html?t=...</code>) sehingga orang tua hanya dapat melihat raport anaknya
+                                sendiri.</li>
                         </ul>
                     </div>
                 </div>

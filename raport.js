@@ -1,12 +1,12 @@
 /* ============================================================
-   RAPORT.JS — Portal Raport & Evaluasi Caberawit (Wali Murid)
-   
-   Supports:
-   - Live synchronization with Firebase RTDB & Firestore
-   - LocalStorage offline resilience (karyawan, raport, absensi)
-   - Real-time student search & period filters
-   - Clean printable report with official Kop Surat
-   - WhatsApp direct teacher consultation & share link
+   RAPORT.JS — Portal Raport Privat Caberawit (Wali Murid)
+
+   Privacy & Security Design:
+   - Strictly scoped to a single student via cryptographic URL token (?t=...)
+   - Never downloads or exposes full student/raport/attendance collections
+   - Reads ONLY Firebase path/doc `raport_shared/{token}` (RTDB / Firestore)
+   - Legacy ?nama= and un-tokenized ?id= URLs are blocked at the Private Gate
+   - Supports per-student multiple raports switcher (same student only)
    ============================================================ */
 
 const firebaseConfig = {
@@ -22,15 +22,19 @@ const firebaseConfig = {
 
 let parentDb = null;
 let parentRtdb = null;
-let isFirebaseConnected = false;
 
-let parentRaportList = [];
-let parentKaryawanList = [];
-let parentAbsensiList = [];
+// Strictly scoped single-student state (never holds other students)
+let currentActiveToken = '';
+let currentRequestedRaportId = '';
+let activePrivatePayload = null;
+let activeStudentRaports = [];
 let currentSelectedRaport = null;
-let currentSelectedStudentName = '';
 
-// Inisialisasi Firebase
+// Active single-node Firebase listener cleanup
+let activeRtdbRef = null;
+let activeRtdbCallback = null;
+let activeFirestoreUnsub = null;
+
 try {
     if (typeof firebase !== 'undefined' && firebase.apps) {
         if (!firebase.apps.length) {
@@ -48,439 +52,475 @@ try {
 }
 
 // Event: DOM Ready
-document.addEventListener('DOMContentLoaded', async () => {
-    loadParentDataFromLocalStorage();
-    await connectFirebaseParent();
-    checkUrlParams();
+document.addEventListener('DOMContentLoaded', () => {
+    bootstrapPrivateRaportPortal();
 });
 
 // ------------------------------------------------------------
-// 1. DATA PERSISTENCE & LOCAL STORAGE
+// 1. TOKEN PARSING & ACCESS BOOTSTRAP
 // ------------------------------------------------------------
 
-function loadParentDataFromLocalStorage() {
-    try {
-        const storedKaryawan = localStorage.getItem('absensiku_karyawan');
-        if (storedKaryawan) {
-            parentKaryawanList = JSON.parse(storedKaryawan).filter(k => !isDemoRecord(k));
-        }
-
-        const storedRaport = localStorage.getItem('absensiku_raport');
-        if (storedRaport) {
-            parentRaportList = JSON.parse(storedRaport);
-        }
-
-        const storedAbsensi = localStorage.getItem('absensiku_absensi');
-        if (storedAbsensi) {
-            parentAbsensiList = JSON.parse(storedAbsensi).filter(a => !isDemoRecord(a));
-        }
-    } catch (e) {
-        console.warn('Error reading localStorage in raport.js:', e);
-    }
-
-    populateParentDropdowns();
-    renderAvailableRaportGrid();
+function validatePrivateToken(raw) {
+    const cleaned = String(raw || '').trim();
+    return /^[A-Za-z0-9_-]{12,64}$/.test(cleaned) ? cleaned : '';
 }
 
-function isDemoRecord(item) {
-    if (!item) return false;
-    if (typeof item.id === 'string' && (item.id.startsWith('demo-') || item.id.includes('demo'))) return true;
-    return false;
+function parseTokenAndRaportFromUrl(searchStr = window.location.search, hashStr = window.location.hash) {
+    const searchParams = new URLSearchParams(searchStr || '');
+    const hashCleaned = (hashStr || '').replace(/^#/, '');
+    const hashParams = hashCleaned.includes('=') ? new URLSearchParams(hashCleaned) : null;
+
+    const rawToken = searchParams.get('t') || searchParams.get('token') || (hashParams ? (hashParams.get('t') || hashParams.get('token')) : '') || '';
+    const rawRaportId = searchParams.get('r') || (hashParams ? hashParams.get('r') : '') || '';
+    const hasLegacyQuery = Boolean(searchParams.get('id') || searchParams.get('nama'));
+
+    return {
+        token: validatePrivateToken(rawToken),
+        rawTokenPresent: Boolean(rawToken),
+        raportId: String(rawRaportId || '').trim(),
+        hasLegacyQuery
+    };
 }
 
-// ------------------------------------------------------------
-// 2. FIREBASE REALTIME SYNCHRONIZATION
-// ------------------------------------------------------------
+function parseManualInput(inputText) {
+    const raw = String(inputText || '').trim();
+    if (!raw) return { token: '', raportId: '' };
 
-async function connectFirebaseParent() {
-    // 1. Realtime Database (RTDB)
-    if (parentRtdb) {
+    // Handle full pasted URL from WhatsApp
+    if (raw.includes('://') || raw.includes('?') || raw.includes('t=')) {
         try {
-            console.log('🔄 Menghubungkan ke Realtime Database...');
-            
-            // Listener Karyawan / Caberawit
-            parentRtdb.ref('karyawan').on('value', (snap) => {
-                const val = snap.val();
-                if (val) {
-                    parentKaryawanList = Object.entries(val)
-                        .map(([id, item]) => ({ id, ...item }))
-                        .filter(k => !isDemoRecord(k));
-                    try { localStorage.setItem('absensiku_karyawan', JSON.stringify(parentKaryawanList)); } catch (e) {}
-                }
-                populateParentDropdowns();
-                refreshCurrentView();
-            });
-
-            // Listener Raport
-            parentRtdb.ref('raport').on('value', (snap) => {
-                const val = snap.val();
-                if (val) {
-                    parentRaportList = Object.entries(val).map(([id, item]) => ({ id, ...item }));
-                    try { localStorage.setItem('absensiku_raport', JSON.stringify(parentRaportList)); } catch (e) {}
-                }
-                populateParentDropdowns();
-                renderAvailableRaportGrid();
-                refreshCurrentView();
-            });
-
-            // Listener Absensi
-            parentRtdb.ref('absensi').on('value', (snap) => {
-                const val = snap.val();
-                if (val) {
-                    parentAbsensiList = Object.entries(val)
-                        .map(([id, item]) => ({ id, ...item }))
-                        .filter(a => !isDemoRecord(a));
-                    try { localStorage.setItem('absensiku_absensi', JSON.stringify(parentAbsensiList)); } catch (e) {}
-                }
-                refreshCurrentView();
-            });
-
-            isFirebaseConnected = true;
-            return;
+            const urlObj = raw.includes('://') ? new URL(raw) : new URL(raw, window.location.origin);
+            const parsed = parseTokenAndRaportFromUrl(urlObj.search, urlObj.hash);
+            if (parsed.token) {
+                return { token: parsed.token, raportId: parsed.raportId };
+            }
         } catch (e) {
-            console.warn('RTDB Error:', e);
+            const match = raw.match(/[?&#](?:t|token)=([A-Za-z0-9_-]{12,64})/);
+            if (match) return { token: match[1], raportId: '' };
         }
     }
 
-    // 2. Cloud Firestore Fallback
-    if (parentDb) {
-        try {
-            console.log('🔄 Menghubungkan ke Cloud Firestore...');
-
-            parentDb.collection('karyawan').onSnapshot(snap => {
-                if (!snap.empty) {
-                    parentKaryawanList = [];
-                    snap.forEach(d => {
-                        const item = { id: d.id, ...d.data() };
-                        if (!isDemoRecord(item)) parentKaryawanList.push(item);
-                    });
-                    try { localStorage.setItem('absensiku_karyawan', JSON.stringify(parentKaryawanList)); } catch (e) {}
-                }
-                populateParentDropdowns();
-                refreshCurrentView();
-            });
-
-            parentDb.collection('raport').onSnapshot(snap => {
-                if (!snap.empty) {
-                    parentRaportList = [];
-                    snap.forEach(d => parentRaportList.push({ id: d.id, ...d.data() }));
-                    try { localStorage.setItem('absensiku_raport', JSON.stringify(parentRaportList)); } catch (e) {}
-                }
-                populateParentDropdowns();
-                renderAvailableRaportGrid();
-                refreshCurrentView();
-            });
-
-            parentDb.collection('absensi').onSnapshot(snap => {
-                if (!snap.empty) {
-                    parentAbsensiList = [];
-                    snap.forEach(d => {
-                        const item = { id: d.id, ...d.data() };
-                        if (!isDemoRecord(item)) parentAbsensiList.push(item);
-                    });
-                    try { localStorage.setItem('absensiku_absensi', JSON.stringify(parentAbsensiList)); } catch (e) {}
-                }
-                refreshCurrentView();
-            });
-
-            isFirebaseConnected = true;
-        } catch (e) {
-            console.warn('Firestore Error:', e);
-        }
-    }
+    return { token: validatePrivateToken(raw), raportId: '' };
 }
 
-// ------------------------------------------------------------
-// 3. DROPDOWN & FILTER HANDLING
-// ------------------------------------------------------------
+async function bootstrapPrivateRaportPortal() {
+    const parsed = parseTokenAndRaportFromUrl();
 
-function populateParentDropdowns() {
-    const selectMurid = document.getElementById('parent-select-murid');
-    const selectPeriode = document.getElementById('parent-filter-periode');
-    const pillsContainer = document.getElementById('quick-student-pills');
-
-    if (!selectMurid) return;
-
-    // Ambil semua nama murid dari:
-    // 1. Data Caberawit (karyawan)
-    // 2. Data Raport yang sudah diterbitkan
-    const nameMap = new Map();
-
-    parentKaryawanList.forEach(k => {
-        const clean = (k.nama || '').trim();
-        if (clean) nameMap.set(clean.toLowerCase(), clean);
-    });
-
-    parentRaportList.forEach(r => {
-        const clean = (r.nama || '').trim();
-        if (clean) nameMap.set(clean.toLowerCase(), clean);
-    });
-
-    const uniqueNames = Array.from(nameMap.values()).sort((a, b) => a.localeCompare(b));
-
-    const curVal = selectMurid.value;
-    selectMurid.innerHTML = '<option value="">— Pilih Nama Putra / Putri Anda —</option>';
-
-    uniqueNames.forEach(nama => {
-        const opt = document.createElement('option');
-        opt.value = nama;
-        opt.textContent = nama;
-        selectMurid.appendChild(opt);
-    });
-
-    if (curVal && uniqueNames.includes(curVal)) {
-        selectMurid.value = curVal;
-    }
-
-    // Populate Periode dropdown
-    if (selectPeriode) {
-        const curP = selectPeriode.value;
-        selectPeriode.innerHTML = '<option value="semua">Semua Periode</option>';
-        const uniquePeriods = Array.from(new Set(parentRaportList.map(r => r.periode).filter(Boolean))).sort().reverse();
-        uniquePeriods.forEach(p => {
-            const opt = document.createElement('option');
-            opt.value = p;
-            opt.textContent = formatPeriodeDisplay(p);
-            selectPeriode.appendChild(opt);
-        });
-        if (curP) selectPeriode.value = curP;
-    }
-
-    // Quick pills di bawah dropdown
-    if (pillsContainer) {
-        if (uniqueNames.length === 0) {
-            pillsContainer.innerHTML = '<span class="text-[11px] text-surface-400">Belum ada murid yang terdaftar di database</span>';
+    if (!parsed.token) {
+        if (parsed.rawTokenPresent) {
+            showPrivateGate('Format kode/tautan privat tidak valid. Periksa kembali tautan resmi yang dikirim oleh guru.');
+        } else if (parsed.hasLegacyQuery) {
+            showPrivateGate('Tautan raport lama (berbasis ID atau nama) telah dinonaktifkan untuk melindungi privasi santri. Silakan minta tautan raport privat terbaru kepada guru/ustadz.');
         } else {
-            pillsContainer.innerHTML = uniqueNames.slice(0, 8).map(nama => `
-                <button type="button" onclick="selectStudentByName('${escapeHtml(nama)}')"
-                    class="px-3 py-1 rounded-full text-xs font-semibold bg-surface-100 hover:bg-violet-100 text-surface-700 hover:text-violet-700 transition-all shrink-0 border border-surface-200/60 active:scale-95">
-                    ${escapeHtml(nama)}
-                </button>
-            `).join('');
+            showPrivateGate('');
         }
-    }
-}
-
-function selectStudentByName(nama) {
-    const selectMurid = document.getElementById('parent-select-murid');
-    if (selectMurid) selectMurid.value = nama;
-    onParentSelectMuridChange();
-}
-
-function onParentSelectMuridChange() {
-    const selectMurid = document.getElementById('parent-select-murid');
-    const selectPeriode = document.getElementById('parent-filter-periode');
-    const nama = selectMurid ? selectMurid.value.trim() : '';
-    const periode = selectPeriode ? selectPeriode.value : 'semua';
-
-    currentSelectedStudentName = nama;
-
-    if (!nama) {
-        hideRaportCard();
         return;
     }
 
-    // Cari raport santri yang sesuai nama & periode
-    let found = parentRaportList.filter(r => (r.nama || '').trim().toLowerCase() === nama.toLowerCase());
-    if (periode !== 'semua') {
-        found = found.filter(r => r.periode === periode);
-    }
-
-    if (found.length > 0) {
-        // Santri memiliki raport
-        displayRaport(found[0]);
-    } else {
-        // Santri belum memiliki raport untuk periode ini -> Tampilkan Pending Card
-        displayPendingStudent(nama);
-    }
+    await openPrivateRaportByToken(parsed.token, parsed.raportId, false);
 }
 
-function onParentFilterChange() {
-    onParentSelectMuridChange();
+async function handleManualTokenSubmit(event) {
+    event.preventDefault();
+    const input = document.getElementById('manual-access-token');
+    const parsed = parseManualInput(input ? input.value : '');
+
+    if (!parsed.token) {
+        showPrivateGate('Kode akses atau tautan privat tidak dikenali. Pastikan Anda menyalin seluruh tautan dari guru.');
+        showParentToast('Kode akses privat tidak valid.', 'info');
+        return;
+    }
+
+    await openPrivateRaportByToken(parsed.token, parsed.raportId, true);
 }
 
-function refreshCurrentView() {
-    if (currentSelectedStudentName) {
-        onParentSelectMuridChange();
-    }
+function returnToPrivateGate() {
+    detachActiveListeners();
+    currentActiveToken = '';
+    currentRequestedRaportId = '';
+    activePrivatePayload = null;
+    activeStudentRaports = [];
+    currentSelectedRaport = null;
+
+    const input = document.getElementById('manual-access-token');
+    if (input) input.value = '';
+
+    try {
+        window.history.replaceState({}, '', window.location.pathname);
+    } catch (e) {}
+
+    showPrivateGate('');
 }
 
 // ------------------------------------------------------------
-// 4. DISPLAY VIEW (RAPORT FOUND VS PENDING)
+// 2. SCOPED SINGLE-TOKEN FIREBASE & OFFLINE FETCHING
 // ------------------------------------------------------------
 
-function displayRaport(raport) {
+function detachActiveListeners() {
+    if (activeRtdbRef && activeRtdbCallback) {
+        try { activeRtdbRef.off('value', activeRtdbCallback); } catch (e) {}
+    }
+    activeRtdbRef = null;
+    activeRtdbCallback = null;
+
+    if (typeof activeFirestoreUnsub === 'function') {
+        try { activeFirestoreUnsub(); } catch (e) {}
+    }
+    activeFirestoreUnsub = null;
+}
+
+function withTimeout(promise, ms = 4500) {
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))
+    ]);
+}
+
+function readLocalScopedSnapshot(token) {
+    try {
+        const raw = localStorage.getItem(`absensiku_raport_shared_${token}`);
+        return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function writeLocalScopedSnapshot(token, payload) {
+    try {
+        localStorage.setItem(`absensiku_raport_shared_${token}`, JSON.stringify(payload));
+    } catch (e) {}
+}
+
+async function openPrivateRaportByToken(token, raportId = '', updateBrowserUrl = true) {
+    detachActiveListeners();
+    currentActiveToken = token;
+    currentRequestedRaportId = raportId;
+
+    showLoadingState();
+
+    // 1. Try Firebase Realtime Database for THIS single token path only
+    if (parentRtdb) {
+        try {
+            const ref = parentRtdb.ref(`raport_shared/${token}`);
+            const snap = await withTimeout(ref.once('value'), 4500);
+            if (snap && snap.exists() && snap.val()) {
+                const payload = snap.val();
+                writeLocalScopedSnapshot(token, payload);
+                applyPrivatePayload(payload, currentRequestedRaportId);
+                if (updateBrowserUrl) syncUrlQuery(token, currentSelectedRaport?.id || raportId);
+
+                // Subscribe live updates ONLY for this token
+                activeRtdbRef = ref;
+                activeRtdbCallback = (liveSnap) => {
+                    const liveVal = liveSnap.val();
+                    if (!liveVal) {
+                        showPrivateGate('Tautan raport privat ini telah dinonaktifkan atau di-reset oleh guru.');
+                        return;
+                    }
+                    writeLocalScopedSnapshot(token, liveVal);
+                    applyPrivatePayload(liveVal, currentSelectedRaport?.id || currentRequestedRaportId);
+                };
+                ref.on('value', activeRtdbCallback);
+                return;
+            }
+        } catch (e) {
+            console.warn('Scoped RTDB lookup warning:', e.message || e);
+        }
+    }
+
+    // 2. Try Cloud Firestore for THIS single token document only
+    if (parentDb) {
+        try {
+            const docRef = parentDb.collection('raport_shared').doc(token);
+            const docSnap = await withTimeout(docRef.get(), 4500);
+            if (docSnap && docSnap.exists && docSnap.data()) {
+                const payload = docSnap.data();
+                writeLocalScopedSnapshot(token, payload);
+                applyPrivatePayload(payload, currentRequestedRaportId);
+                if (updateBrowserUrl) syncUrlQuery(token, currentSelectedRaport?.id || raportId);
+
+                // Subscribe live updates ONLY for this document
+                activeFirestoreUnsub = docRef.onSnapshot((liveDoc) => {
+                    if (!liveDoc.exists || !liveDoc.data()) {
+                        showPrivateGate('Tautan raport privat ini telah dinonaktifkan atau di-reset oleh guru.');
+                        return;
+                    }
+                    const liveVal = liveDoc.data();
+                    writeLocalScopedSnapshot(token, liveVal);
+                    applyPrivatePayload(liveVal, currentSelectedRaport?.id || currentRequestedRaportId);
+                });
+                return;
+            }
+        } catch (e) {
+            console.warn('Scoped Firestore lookup warning:', e.message || e);
+        }
+    }
+
+    // 3. Offline fallback ONLY for this specific token cache (never scans all students)
+    const cached = readLocalScopedSnapshot(token);
+    if (cached && cached.student) {
+        applyPrivatePayload(cached, currentRequestedRaportId);
+        if (updateBrowserUrl) syncUrlQuery(token, currentSelectedRaport?.id || raportId);
+        showParentToast('Menampilkan salinan raport tersimpan (mode offline).', 'info');
+        return;
+    }
+
+    showPrivateGate('Tautan raport privat tidak ditemukan, kedaluwarsa, atau telah diperbarui oleh guru. Silakan minta tautan terbaru kepada guru/ustadz.');
+}
+
+function syncUrlQuery(token, raportId = '') {
+    try {
+        const params = new URLSearchParams();
+        if (token) params.set('t', token);
+        if (raportId) params.set('r', raportId);
+        window.history.replaceState({}, '', `${window.location.pathname}?${params.toString()}`);
+    } catch (e) {}
+}
+
+// ------------------------------------------------------------
+// 3. PAYLOAD NORMALIZATION & PRIVATE RENDERING
+// ------------------------------------------------------------
+
+function normalizeRaportsCollection(rawRaports) {
+    if (!rawRaports) return [];
+    const list = Array.isArray(rawRaports)
+        ? rawRaports
+        : Object.entries(rawRaports).map(([id, item]) => ({ id, ...item }));
+
+    return list
+        .filter(Boolean)
+        .sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0));
+}
+
+function applyPrivatePayload(payload, preferredRaportId = '') {
+    if (!payload || !payload.student) {
+        showPrivateGate('Data raport untuk tautan ini tidak tersedia.');
+        return;
+    }
+
+    activePrivatePayload = payload;
+    const student = payload.student;
+    const attendance = payload.attendance || { hadir: 0, izin: 0, sakit: 0, alpa: 0, persen: 100 };
+    activeStudentRaports = normalizeRaportsCollection(payload.raports);
+
+    updateAuthenticatedHero(student, activeStudentRaports);
+    document.getElementById('btn-open-private-gate')?.classList.remove('hidden');
+
+    if (activeStudentRaports.length === 0) {
+        displayPendingStudent(student, attendance);
+        return;
+    }
+
+    // Strictly restrict selection ONLY within this student's own raports
+    let selected = preferredRaportId
+        ? activeStudentRaports.find(r => r.id === preferredRaportId)
+        : null;
+
+    if (!selected) {
+        selected = activeStudentRaports[0];
+    }
+
+    currentRequestedRaportId = selected.id;
+    syncStudentRaportSwitcher(selected.id);
+    displayRaport(selected, attendance, student);
+}
+
+function updateAuthenticatedHero(student, raports) {
+    const nama = student.nama || 'Santri';
+    const titleEl = document.getElementById('hero-title');
+    const subtitleEl = document.getElementById('hero-subtitle');
+    const switcherBar = document.getElementById('student-raport-bar');
+    const switcherName = document.getElementById('switcher-student-name');
+    const selectEl = document.getElementById('student-raport-select');
+    const pillsEl = document.getElementById('student-raport-pills');
+
+    if (titleEl) titleEl.textContent = `Raport Ananda ${nama}`;
+    if (subtitleEl) {
+        subtitleEl.textContent = `Tautan privat terverifikasi khusus untuk ananda ${nama}. Data santri lain tidak dapat diakses dari tautan ini.`;
+    }
+    if (switcherName) switcherName.textContent = nama;
+
+    if (!switcherBar) return;
+
+    if (!raports || raports.length <= 1) {
+        switcherBar.classList.add('hidden');
+        return;
+    }
+
+    switcherBar.classList.remove('hidden');
+
+    if (selectEl) {
+        selectEl.innerHTML = '';
+        raports.forEach(item => {
+            const opt = document.createElement('option');
+            opt.value = item.id;
+            opt.textContent = `${formatPeriodeDisplay(item.periode)} — ${item.mapel || 'Materi'} (${item.predikat || 'Baik'})`;
+            selectEl.appendChild(opt);
+        });
+    }
+
+    if (pillsEl) {
+        pillsEl.innerHTML = '';
+        raports.forEach(item => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.raportId = item.id;
+            btn.className = 'student-raport-pill px-3 py-1 rounded-full text-xs font-semibold transition-all shrink-0 border active:scale-95';
+            btn.textContent = `${formatPeriodeDisplay(item.periode)} • ${item.mapel || 'Evaluasi'}`;
+            btn.onclick = () => selectOwnRaportById(item.id);
+            pillsEl.appendChild(btn);
+        });
+    }
+}
+
+function syncStudentRaportSwitcher(selectedId) {
+    const selectEl = document.getElementById('student-raport-select');
+    if (selectEl && selectedId) {
+        selectEl.value = selectedId;
+    }
+
+    document.querySelectorAll('.student-raport-pill').forEach(btn => {
+        const isActive = btn.dataset.raportId === selectedId;
+        btn.className = isActive
+            ? 'student-raport-pill px-3 py-1 rounded-full text-xs font-bold transition-all shrink-0 border bg-violet-600 text-white border-violet-600 shadow-sm'
+            : 'student-raport-pill px-3 py-1 rounded-full text-xs font-semibold transition-all shrink-0 border bg-surface-100 hover:bg-violet-100 text-surface-700 hover:text-violet-700 border-surface-200/60';
+    });
+}
+
+function onStudentRaportSelectChange() {
+    const selectEl = document.getElementById('student-raport-select');
+    if (selectEl && selectEl.value) {
+        selectOwnRaportById(selectEl.value);
+    }
+}
+
+function selectOwnRaportById(raportId) {
+    const target = activeStudentRaports.find(r => r.id === raportId);
+    if (!target || !activePrivatePayload) return;
+
+    currentRequestedRaportId = target.id;
+    syncStudentRaportSwitcher(target.id);
+    syncUrlQuery(currentActiveToken, target.id);
+    displayRaport(target, activePrivatePayload.attendance, activePrivatePayload.student);
+}
+
+// ------------------------------------------------------------
+// 4. VIEW STATES (LOADING / RAPORT / PENDING / PRIVATE GATE)
+// ------------------------------------------------------------
+
+function setPortalViewState(stateName) {
+    document.getElementById('raport-loading-state')?.classList.toggle('hidden', stateName !== 'loading');
+    document.getElementById('raport-display-card')?.classList.toggle('hidden', stateName !== 'display');
+    document.getElementById('raport-pending-card')?.classList.toggle('hidden', stateName !== 'pending');
+    document.getElementById('raport-private-gate')?.classList.toggle('hidden', stateName !== 'gate');
+}
+
+function showLoadingState() {
+    document.getElementById('student-raport-bar')?.classList.add('hidden');
+    setPortalViewState('loading');
+}
+
+function showPrivateGate(alertMessage = '') {
+    const titleEl = document.getElementById('hero-title');
+    const subtitleEl = document.getElementById('hero-subtitle');
+    if (titleEl) titleEl.textContent = 'Pantau Perkembangan & Evaluasi Ananda';
+    if (subtitleEl) {
+        subtitleEl.textContent = 'Tautan ini bersifat pribadi. Setiap wali murid hanya dapat melihat laporan evaluasi belajar dan kehadiran putra/putrinya sendiri.';
+    }
+
+    document.getElementById('student-raport-bar')?.classList.add('hidden');
+    document.getElementById('btn-open-private-gate')?.classList.add('hidden');
+
+    const alertBox = document.getElementById('gate-alert');
+    const alertText = document.getElementById('gate-alert-text');
+    if (alertBox && alertText) {
+        if (alertMessage) {
+            alertText.textContent = alertMessage;
+            alertBox.classList.remove('hidden');
+        } else {
+            alertBox.classList.add('hidden');
+        }
+    }
+
+    setPortalViewState('gate');
+}
+
+function renderAttendanceStats(prefix, attendance) {
+    const hadir = Number(attendance?.hadir) || 0;
+    const izin = Number(attendance?.izin) || 0;
+    const sakit = Number(attendance?.sakit) || 0;
+    const alpa = Number(attendance?.alpa) || 0;
+    const total = hadir + izin + sakit + alpa;
+    const persen = typeof attendance?.persen === 'number'
+        ? attendance.persen
+        : (total > 0 ? Math.round((hadir / total) * 100) : 100);
+
+    const setEl = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+    };
+
+    setEl(`${prefix}-hadir-count`, hadir);
+    setEl(`${prefix}-izin-count`, izin);
+    setEl(`${prefix}-sakit-count`, sakit);
+    setEl(`${prefix}-alpa-count`, alpa);
+    setEl(`${prefix}-persen-hadir`, `${persen}%`);
+}
+
+function displayRaport(raport, attendance, studentFallback = {}) {
     currentSelectedRaport = raport;
+    const studentName = raport.nama || studentFallback.nama || 'Santri';
+    const studentClass = raport.kelas || studentFallback.kelas || 'Caberawit';
 
-    document.getElementById('display-nama').textContent = raport.nama;
-    document.getElementById('display-kelas').textContent = raport.kelas || 'Caberawit';
+    document.getElementById('display-nama').textContent = studentName;
+    document.getElementById('display-kelas').textContent = studentClass;
     document.getElementById('display-periode').textContent = `Periode: ${formatPeriodeDisplay(raport.periode)}`;
     document.getElementById('display-predikat').textContent = raport.predikat || 'Baik';
-    document.getElementById('display-mapel').textContent = raport.mapel || 'Al-Qur\'an';
+    document.getElementById('display-mapel').textContent = raport.mapel || "Al-Qur'an";
     document.getElementById('display-kekurangan').textContent = raport.kekurangan || 'Alhamdulillah, tidak ada kekurangan materi yang mencolok.';
     document.getElementById('display-saran').textContent = raport.saran || 'Mohon didampingi mengulang dan melancarkan hafalan di rumah secara berkala.';
     document.getElementById('display-catatan').textContent = `"${raport.catatan || 'Terus istiqomah dan semangat dalam belajar serta mengaji.'}"`;
-    document.getElementById('display-avatar').textContent = getInitials(raport.nama);
+    document.getElementById('display-avatar').textContent = getInitials(studentName);
 
-    // Predikat badge styling
     const predikatEl = document.getElementById('display-predikat');
     if (raport.predikat === 'Sangat Baik') predikatEl.className = 'text-sm sm:text-lg font-extrabold text-emerald-600 mt-0.5';
     else if (raport.predikat === 'Baik') predikatEl.className = 'text-sm sm:text-lg font-extrabold text-teal-600 mt-0.5';
     else if (raport.predikat === 'Cukup') predikatEl.className = 'text-sm sm:text-lg font-extrabold text-amber-600 mt-0.5';
     else predikatEl.className = 'text-sm sm:text-lg font-extrabold text-rose-600 mt-0.5';
 
-    // Hitung absensi anak
-    calculateStudentAttendance(raport.nama);
-
-    // Switch views
-    document.getElementById('raport-display-card').classList.remove('hidden');
-    document.getElementById('raport-pending-card')?.classList.add('hidden');
-    document.getElementById('raport-empty-state').classList.add('hidden');
+    renderAttendanceStats('display', attendance);
+    setPortalViewState('display');
 
     if (window.innerWidth < 768) {
-        document.getElementById('raport-display-card').scrollIntoView({ behavior: 'smooth' });
+        document.getElementById('raport-display-card')?.scrollIntoView({ behavior: 'smooth' });
     }
 }
 
-function displayPendingStudent(nama) {
+function displayPendingStudent(student, attendance) {
     currentSelectedRaport = null;
+    const nama = student.nama || 'Santri';
+    const kelas = student.kelas || 'Peserta Caberawit';
 
-    // Cari info murid dari karyawan
-    const studentInfo = parentKaryawanList.find(k => (k.nama || '').trim().toLowerCase() === nama.toLowerCase());
-    const kelas = studentInfo ? (studentInfo.jabatan || 'Peserta Caberawit') : 'Caberawit';
+    document.getElementById('pending-nama').textContent = nama;
+    document.getElementById('pending-kelas').textContent = kelas;
+    document.getElementById('pending-avatar').textContent = getInitials(nama);
 
-    const pendingEl = document.getElementById('raport-pending-card');
-    if (pendingEl) {
-        document.getElementById('pending-nama').textContent = nama;
-        document.getElementById('pending-kelas').textContent = kelas;
-        document.getElementById('pending-avatar').textContent = getInitials(nama);
+    renderAttendanceStats('pending', attendance);
+    setPortalViewState('pending');
 
-        calculateStudentAttendanceForPending(nama);
-
-        pendingEl.classList.remove('hidden');
-        document.getElementById('raport-display-card').classList.add('hidden');
-        document.getElementById('raport-empty-state').classList.add('hidden');
-
-        if (window.innerWidth < 768) {
-            pendingEl.scrollIntoView({ behavior: 'smooth' });
-        }
-    } else {
-        hideRaportCard();
-        showParentToast(`Raport untuk ananda ${nama} belum diterbitkan.`, 'info');
-    }
-}
-
-function hideRaportCard() {
-    currentSelectedRaport = null;
-    currentSelectedStudentName = '';
-    document.getElementById('raport-display-card').classList.add('hidden');
-    document.getElementById('raport-pending-card')?.classList.add('hidden');
-    document.getElementById('raport-empty-state').classList.remove('hidden');
-}
-
-function calculateStudentAttendance(nama) {
-    const studentAbsensi = parentAbsensiList.filter(a => (a.nama || '').trim().toLowerCase() === nama.trim().toLowerCase());
-    const hadir = studentAbsensi.filter(a => a.status === 'Hadir').length;
-    const izin = studentAbsensi.filter(a => a.status === 'Izin').length;
-    const sakit = studentAbsensi.filter(a => a.status === 'Sakit').length;
-    const alpa = studentAbsensi.filter(a => a.status === 'Alpa').length;
-
-    const total = hadir + izin + sakit + alpa;
-    const persen = total > 0 ? Math.round((hadir / total) * 100) : 100;
-
-    const elHadir = document.getElementById('display-hadir-count');
-    const elIzin = document.getElementById('display-izin-count');
-    const elSakit = document.getElementById('display-sakit-count');
-    const elAlpa = document.getElementById('display-alpa-count');
-    const elPersen = document.getElementById('display-persen-hadir');
-
-    if (elHadir) elHadir.textContent = hadir;
-    if (elIzin) elIzin.textContent = izin;
-    if (elSakit) elSakit.textContent = sakit;
-    if (elAlpa) elAlpa.textContent = alpa;
-    if (elPersen) elPersen.textContent = `${persen}%`;
-}
-
-function calculateStudentAttendanceForPending(nama) {
-    const studentAbsensi = parentAbsensiList.filter(a => (a.nama || '').trim().toLowerCase() === nama.trim().toLowerCase());
-    const hadir = studentAbsensi.filter(a => a.status === 'Hadir').length;
-    const izin = studentAbsensi.filter(a => a.status === 'Izin').length;
-    const sakit = studentAbsensi.filter(a => a.status === 'Sakit').length;
-    const alpa = studentAbsensi.filter(a => a.status === 'Alpa').length;
-
-    const total = hadir + izin + sakit + alpa;
-    const persen = total > 0 ? Math.round((hadir / total) * 100) : 100;
-
-    const elHadir = document.getElementById('pending-hadir-count');
-    const elIzin = document.getElementById('pending-izin-count');
-    const elSakit = document.getElementById('pending-sakit-count');
-    const elAlpa = document.getElementById('pending-alpa-count');
-    const elPersen = document.getElementById('pending-persen-hadir');
-
-    if (elHadir) elHadir.textContent = hadir;
-    if (elIzin) elIzin.textContent = izin;
-    if (elSakit) elSakit.textContent = sakit;
-    if (elAlpa) elAlpa.textContent = alpa;
-    if (elPersen) elPersen.textContent = `${persen}%`;
-}
-
-function renderAvailableRaportGrid() {
-    const grid = document.getElementById('available-raport-grid');
-    if (!grid) return;
-
-    if (parentRaportList.length === 0) {
-        grid.innerHTML = '<p class="text-xs text-surface-400 py-4 col-span-2 text-center">Belum ada lembar raport yang diterbitkan.</p>';
-        return;
-    }
-
-    grid.innerHTML = parentRaportList.slice(0, 8).map(item => `
-        <div onclick="selectStudentByName('${escapeHtml(item.nama)}')"
-            class="p-4 rounded-2xl border border-surface-200/80 hover:border-violet-300 hover:shadow-md bg-white hover:bg-violet-50/30 transition-all cursor-pointer group shadow-sm">
-            <div class="flex items-center gap-3">
-                <div class="w-10 h-10 rounded-xl bg-violet-100 text-violet-700 flex items-center justify-center font-bold text-sm shrink-0 group-hover:scale-105 transition-transform">
-                    ${getInitials(item.nama)}
-                </div>
-                <div class="min-w-0 flex-1">
-                    <h5 class="text-xs sm:text-sm font-bold text-surface-800 truncate">${escapeHtml(item.nama)}</h5>
-                    <p class="text-[11px] text-surface-400 truncate">${escapeHtml(item.kelas)} • ${formatPeriodeDisplay(item.periode)}</p>
-                </div>
-                <span class="text-xs text-violet-600 font-bold group-hover:translate-x-1 transition-transform">&rarr;</span>
-            </div>
-        </div>
-    `).join('');
-}
-
-// ------------------------------------------------------------
-// 5. URL PARAMS & QUICK ACCESS
-// ------------------------------------------------------------
-
-function checkUrlParams() {
-    const urlParams = new URLSearchParams(window.location.search);
-    const idParam = urlParams.get('id');
-    const namaParam = urlParams.get('nama');
-
-    if (idParam) {
-        const found = parentRaportList.find(r => r.id === idParam);
-        if (found) {
-            const selectMurid = document.getElementById('parent-select-murid');
-            if (selectMurid) selectMurid.value = found.nama;
-            displayRaport(found);
-            return;
-        }
-    }
-
-    if (namaParam) {
-        selectStudentByName(namaParam);
+    if (window.innerWidth < 768) {
+        document.getElementById('raport-pending-card')?.scrollIntoView({ behavior: 'smooth' });
     }
 }
 
 // ------------------------------------------------------------
-// 6. PRINT & PDF DOWNLOAD (SAFE HTML GENERATION)
+// 5. PRINT & PDF DOWNLOAD (SAFE HTML GENERATION)
 // ------------------------------------------------------------
 
 function printCurrentRaport() {
     if (!currentSelectedRaport) return;
     const item = currentSelectedRaport;
+    const studentName = item.nama || activePrivatePayload?.student?.nama || 'Santri';
     const dateFormatted = new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
 
     const printWin = window.open('', '_blank');
@@ -494,7 +534,7 @@ function printCurrentRaport() {
         '<html lang="id">',
         '<head>',
         '<meta charset="UTF-8">',
-        '<title>Raport Caberawit - ' + escapeHtml(item.nama) + '</title>',
+        '<title>Raport Caberawit - ' + escapeHtml(studentName) + '</title>',
         '<style>',
         '@page { size: A4 portrait; margin: 15mm; }',
         '* { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }',
@@ -529,12 +569,12 @@ function printCurrentRaport() {
         '<p>Sistem Informasi Perkembangan Pembelajaran Caberawit Terintegrasi</p>',
         '</div>',
         '<div style="text-align: center;">',
-        '<span class="badge-title">RAPORT PERIODE: ' + formatPeriodeDisplay(item.periode).toUpperCase() + '</span>',
+        '<span class="badge-title">RAPORT PERIODE: ' + escapeHtml(formatPeriodeDisplay(item.periode).toUpperCase()) + '</span>',
         '</div>',
         '<table class="identity-table">',
-        '<tr><td class="label">Nama Lengkap Murid</td><td><b>' + escapeHtml(item.nama) + '</b></td><td class="label">Kelas / Kelompok</td><td>' + escapeHtml(item.kelas) + '</td></tr>',
-        '<tr><td class="label">Mata Pelajaran</td><td><b>' + escapeHtml(item.mapel) + '</b></td><td class="label">Predikat Capaian</td><td><b>' + escapeHtml(item.predikat) + '</b></td></tr>',
-        '<tr><td class="label">Status Evaluasi</td><td>Resmi Terbit</td><td class="label">Tanggal Cetak</td><td>' + dateFormatted + '</td></tr>',
+        '<tr><td class="label">Nama Lengkap Murid</td><td><b>' + escapeHtml(studentName) + '</b></td><td class="label">Kelas / Kelompok</td><td>' + escapeHtml(item.kelas || '-') + '</td></tr>',
+        '<tr><td class="label">Mata Pelajaran</td><td><b>' + escapeHtml(item.mapel || '-') + '</b></td><td class="label">Predikat Capaian</td><td><b>' + escapeHtml(item.predikat || '-') + '</b></td></tr>',
+        '<tr><td class="label">Status Evaluasi</td><td>Resmi Terbit (Privat)</td><td class="label">Tanggal Cetak</td><td>' + dateFormatted + '</td></tr>',
         '</table>',
         '<div class="box box-warning">',
         '<h3>⚠️ KEKURANGAN MATERI (HAL YANG PERLU DITINGKATKAN):</h3>',
@@ -551,7 +591,7 @@ function printCurrentRaport() {
         '<td class="sig-col">Ditetapkan pada: ' + dateFormatted + '<br><b>Guru Pengajar / Wali Kelas</b><div class="sig-space"></div>( <b>Ustadz / Ustadzah</b> )</td>',
         '</tr>',
         '</table>',
-        '<div class="footer">Dokumen resmi dicetak melalui Portal Raport Caberawit.</div>',
+        '<div class="footer">Dokumen resmi dicetak melalui Portal Raport Privat Caberawit.</div>',
         '</body>',
         '</html>'
     ].join('\n');
@@ -563,11 +603,11 @@ function printCurrentRaport() {
 }
 
 // ------------------------------------------------------------
-// 7. ACTIONS: WHATSAPP CONSULTATION & SHARING
+// 6. ACTIONS: WHATSAPP CONSULTATION & PRIVATE LINK SHARING
 // ------------------------------------------------------------
 
 function contactTeacherWhatsApp(customNama = '') {
-    const studentName = customNama || (currentSelectedRaport ? currentSelectedRaport.nama : currentSelectedStudentName);
+    const studentName = customNama || currentSelectedRaport?.nama || activePrivatePayload?.student?.nama || '';
     const mapel = currentSelectedRaport ? currentSelectedRaport.mapel : 'Pembelajaran Caberawit';
     const periode = currentSelectedRaport ? formatPeriodeDisplay(currentSelectedRaport.periode) : 'Bulan ini';
 
@@ -583,30 +623,37 @@ function contactTeacherWhatsApp(customNama = '') {
 }
 
 function shareRaportLink() {
-    let url = window.location.href.split('?')[0];
-    if (currentSelectedRaport) {
-        url += `?id=${currentSelectedRaport.id}`;
-    } else if (currentSelectedStudentName) {
-        url += `?nama=${encodeURIComponent(currentSelectedStudentName)}`;
+    if (!currentActiveToken) {
+        showParentToast('Tautan privat belum aktif.', 'info');
+        return;
     }
+
+    const baseUrl = `${window.location.origin}${window.location.pathname}`;
+    const params = new URLSearchParams();
+    params.set('t', currentActiveToken);
+    if (currentSelectedRaport?.id) {
+        params.set('r', currentSelectedRaport.id);
+    }
+    const url = `${baseUrl}?${params.toString()}`;
+    const studentName = currentSelectedRaport?.nama || activePrivatePayload?.student?.nama || 'Santri';
 
     if (navigator.share) {
         navigator.share({
-            title: `Raport Caberawit - ${currentSelectedRaport ? currentSelectedRaport.nama : currentSelectedStudentName}`,
-            text: `Lembar Raport & Evaluasi Pembelajaran ananda ${currentSelectedRaport ? currentSelectedRaport.nama : currentSelectedStudentName}`,
+            title: `Raport Privat - ${studentName}`,
+            text: `Tautan raport privat ananda ${studentName}`,
             url: url
         }).catch(() => {});
     } else {
         navigator.clipboard.writeText(url).then(() => {
-            showParentToast('Tautan raport berhasil disalin ke clipboard!', 'success');
+            showParentToast('Tautan raport privat berhasil disalin!', 'success');
         }).catch(() => {
-            prompt('Salin tautan ini:', url);
+            prompt('Salin tautan privat ini:', url);
         });
     }
 }
 
 // ------------------------------------------------------------
-// 8. UTILITIES
+// 7. UTILITIES
 // ------------------------------------------------------------
 
 function formatPeriodeDisplay(periodeStr) {
@@ -614,13 +661,13 @@ function formatPeriodeDisplay(periodeStr) {
     const parts = periodeStr.split('-');
     if (parts.length !== 2) return periodeStr;
     const months = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
-    const mIdx = parseInt(parts[1]) - 1;
+    const mIdx = parseInt(parts[1], 10) - 1;
     return `${months[mIdx] || parts[1]} ${parts[0]}`;
 }
 
 function getInitials(name) {
     if (!name) return '?';
-    const parts = name.trim().split(' ');
+    const parts = name.trim().split(/\s+/);
     if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
     return name.substring(0, 2).toUpperCase();
 }
@@ -635,9 +682,12 @@ function escapeHtml(text) {
 function showParentToast(msg, type = 'info') {
     const container = document.getElementById('parent-toast-container');
     if (!container) return;
+    const icon = type === 'success'
+        ? '<i class="fa-solid fa-circle-check text-emerald-400"></i>'
+        : '<i class="fa-solid fa-circle-info text-primary-400"></i>';
     const t = document.createElement('div');
     t.className = 'px-4 py-3 bg-surface-900 text-white text-xs font-semibold rounded-xl shadow-xl flex items-center gap-2 pointer-events-auto animate-slide-up';
-    t.innerHTML = `<i class="fa-solid fa-circle-info text-primary-400"></i> <span>${escapeHtml(msg)}</span>`;
+    t.innerHTML = `${icon} <span>${escapeHtml(msg)}</span>`;
     container.appendChild(t);
     setTimeout(() => t.remove(), 3500);
 }

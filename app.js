@@ -666,6 +666,7 @@ function setupRealtimeDbListeners() {
         renderRecentScansFeed();
         if (currentPage === 'rekap') filterRekapData();
         refreshCaberawitDetailIfOpen();
+        if (typeof scheduleBulkPrivateRaportSnapshotsSync === 'function') scheduleBulkPrivateRaportSnapshotsSync();
     });
 
     // 2. Karyawan / Caberawit listener dengan auto-deduplikasi
@@ -695,6 +696,7 @@ function setupRealtimeDbListeners() {
         if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
         if (typeof refreshFaceIDDataUI === 'function') refreshFaceIDDataUI();
         refreshCaberawitDetailIfOpen();
+        if (typeof scheduleBulkPrivateRaportSnapshotsSync === 'function') scheduleBulkPrivateRaportSnapshotsSync();
     });
 }
 
@@ -729,6 +731,7 @@ function setupFirestoreListeners() {
         renderRecentScansFeed();
         if (currentPage === 'rekap') filterRekapData();
         refreshCaberawitDetailIfOpen();
+        if (typeof scheduleBulkPrivateRaportSnapshotsSync === 'function') scheduleBulkPrivateRaportSnapshotsSync();
     });
 
     // 2. Karyawan / Caberawit listener dengan auto-deduplikasi
@@ -758,6 +761,7 @@ function setupFirestoreListeners() {
         if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
         if (typeof refreshFaceIDDataUI === 'function') refreshFaceIDDataUI();
         refreshCaberawitDetailIfOpen();
+        if (typeof scheduleBulkPrivateRaportSnapshotsSync === 'function') scheduleBulkPrivateRaportSnapshotsSync();
     });
 }
 
@@ -924,12 +928,14 @@ async function clearAllData() {
     localStorage.removeItem('absensiku_karyawan');
     localStorage.removeItem('absensiku_raport');
     localStorage.removeItem('absensiku_seeded');
+    if (typeof clearAllLocalScopedRaportSnapshots === 'function') clearAllLocalScopedRaportSnapshots();
 
     if (isFirebaseConnected) {
         if (activeEngine === 'rtdb' && rtdb) {
             rtdb.ref('absensi').remove().catch(() => {});
             rtdb.ref('karyawan').remove().catch(() => {});
             rtdb.ref('raport').remove().catch(() => {});
+            rtdb.ref('raport_shared').remove().catch(() => {});
         } else if (activeEngine === 'firestore' && db) {
             try {
                 const absSnap = await db.collection('absensi').get();
@@ -938,6 +944,8 @@ async function clearAllData() {
                 karSnap.forEach(d => d.ref.delete());
                 const rapSnap = await db.collection('raport').get();
                 rapSnap.forEach(d => d.ref.delete());
+                const sharedSnap = await db.collection('raport_shared').get();
+                sharedSnap.forEach(d => d.ref.delete());
             } catch (e) {}
         }
     }
@@ -1485,6 +1493,9 @@ async function executeDeleteSelectedRekap() {
     if (count === 0) return;
 
     const idsToDelete = Array.from(selectedRekapIds);
+    const affectedNames = new Set(
+        allAbsensiData.filter(d => selectedRekapIds.has(d.id) && d.nama).map(d => d.nama)
+    );
 
     // Animasi Livewire baris keluar bersamaan
     await LivewireEngine.animateRowDelete(idsToDelete.map(id => `#rekap-row-${id}, #attendance-row-${id}, #prev-row-${id}`).join(', '));
@@ -1501,6 +1512,9 @@ async function executeDeleteSelectedRekap() {
     allAbsensiData = allAbsensiData.filter(d => !selectedRekapIds.has(d.id));
     selectedRekapIds.clear();
     saveToLocalStorage();
+    affectedNames.forEach(n => {
+        if (typeof syncPrivateRaportSnapshotIfTracked === 'function') syncPrivateRaportSnapshotIfTracked(n);
+    });
 
     updateStatCards();
     renderAttendanceTable();
@@ -1796,8 +1810,7 @@ async function handleSubmitAbsensi(event) {
 
     allAbsensiData.unshift(newRecord);
     saveToLocalStorage();
-
-    // Livewire in-place refresh & highlight - HANYA TABEL YANG KE-REFRESH TANPA GANTI HALAMAN
+    if (typeof syncPrivateRaportSnapshotIfTracked === 'function') syncPrivateRaportSnapshotIfTracked(nama);
     LivewireEngine.highlightRow(newRecord.id);
     updateStatCards();
     renderAttendanceTable();
@@ -1870,6 +1883,7 @@ async function handleQuickSubmitAbsensi(event) {
 
     allAbsensiData.unshift(newRecord);
     saveToLocalStorage();
+    if (typeof syncPrivateRaportSnapshotIfTracked === 'function') syncPrivateRaportSnapshotIfTracked(nama);
 
     LivewireEngine.highlightRow(newRecord.id);
     updateStatCards();
@@ -1974,8 +1988,15 @@ async function handleUpdateAbsensi(event) {
     }
 
     const idx = allAbsensiData.findIndex(d => d.id === id);
+    const prevNama = idx !== -1 ? allAbsensiData[idx].nama : '';
     if (idx !== -1) allAbsensiData[idx] = { ...allAbsensiData[idx], ...updatedData };
     saveToLocalStorage();
+    if (typeof syncPrivateRaportSnapshotIfTracked === 'function') {
+        if (prevNama && normalizeStudentNameKey(prevNama) !== normalizeStudentNameKey(nama)) {
+            syncPrivateRaportSnapshotIfTracked(prevNama);
+        }
+        syncPrivateRaportSnapshotIfTracked(nama);
+    }
 
     LivewireEngine.highlightRow(id);
     updateStatCards();
@@ -2014,6 +2035,9 @@ async function deleteAbsensi(id) {
     allAbsensiData = allAbsensiData.filter(d => d.id !== id);
     selectedRekapIds.delete(id);
     saveToLocalStorage();
+    if (item && item.nama && typeof syncPrivateRaportSnapshotIfTracked === 'function') {
+        syncPrivateRaportSnapshotIfTracked(item.nama);
+    }
 
     updateStatCards();
     renderAttendanceTable();
@@ -2237,6 +2261,9 @@ async function executeDeleteSelectedKaryawan() {
     if (count === 0) return;
 
     const idsToDelete = Array.from(selectedKaryawanIds);
+    const tokensToDelete = allKaryawanData
+        .filter(k => selectedKaryawanIds.has(k.id) && k.raportToken)
+        .map(k => k.raportToken);
 
     // Animasi Livewire baris keluar bersamaan
     await LivewireEngine.animateRowDelete(idsToDelete.map(id => `#karyawan-row-${id}`).join(', '));
@@ -2252,6 +2279,10 @@ async function executeDeleteSelectedKaryawan() {
     allKaryawanData = allKaryawanData.filter(k => !selectedKaryawanIds.has(k.id));
     selectedKaryawanIds.clear();
     saveKaryawanToLocalStorage();
+    tokensToDelete.forEach(tok => {
+        if (typeof deletePrivateRaportSnapshotByToken === 'function') deletePrivateRaportSnapshotByToken(tok);
+    });
+    if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
     renderKaryawanTable(allKaryawanData);
     updateKaryawanDatalist();
     updateKaryawanBulkUI();
@@ -2416,6 +2447,7 @@ async function handleSubmitKaryawan(event) {
         alamat,
         catatan,
         pencapaian: createDefaultPencapaianList(),
+        raportToken: generateRaportPrivacyToken(),
         createdAt: Date.now()
     };
 
@@ -2439,6 +2471,8 @@ async function handleSubmitKaryawan(event) {
             allKaryawanData.sort((a, b) => (a.nama || '').localeCompare(b.nama || ''));
         }
         saveKaryawanToLocalStorage();
+        if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
+        if (typeof syncPrivateRaportSnapshot === 'function') syncPrivateRaportSnapshot(nama, true);
         LivewireEngine.highlightRow(newKaryawan.id);
         renderKaryawanTable(allKaryawanData);
         updateKaryawanDatalist();
@@ -2456,6 +2490,8 @@ async function handleSubmitKaryawan(event) {
             allKaryawanData.push(newKaryawan);
         }
         saveKaryawanToLocalStorage();
+        if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
+        if (typeof syncPrivateRaportSnapshot === 'function') syncPrivateRaportSnapshot(nama, true);
         LivewireEngine.highlightRow(newKaryawan.id);
         renderKaryawanTable(allKaryawanData);
         updateKaryawanDatalist();
@@ -2524,6 +2560,10 @@ async function handleUpdateKaryawan(event) {
     const idx = allKaryawanData.findIndex(k => k.id === id);
     if (idx !== -1) allKaryawanData[idx] = { ...allKaryawanData[idx], ...updated };
     saveKaryawanToLocalStorage();
+    if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
+    if (updated.nama && typeof syncPrivateRaportSnapshotIfTracked === 'function') {
+        syncPrivateRaportSnapshotIfTracked(updated.nama);
+    }
     LivewireEngine.highlightRow(id);
     renderKaryawanTable(allKaryawanData);
     updateKaryawanDatalist();
@@ -2554,6 +2594,10 @@ async function deleteKaryawan(id) {
     allKaryawanData = allKaryawanData.filter(k => k.id !== id);
     selectedKaryawanIds.delete(id);
     saveKaryawanToLocalStorage();
+    if (item && item.raportToken && typeof deletePrivateRaportSnapshotByToken === 'function') {
+        deletePrivateRaportSnapshotByToken(item.raportToken);
+    }
+    if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
     renderKaryawanTable(allKaryawanData);
     updateKaryawanDatalist();
     updateKaryawanBulkUI();
@@ -3546,7 +3590,8 @@ async function recordAutoAttendance(nama, role, sourceLabel, caberawitId = '') {
             nama: nama,
             jabatan: role || 'Peserta Caberawit',
             email: '',
-            telepon: ''
+            telepon: '',
+            raportToken: generateRaportPrivacyToken()
         };
         allKaryawanData.push(newCaberawit);
         saveKaryawanToLocalStorage();
@@ -3561,6 +3606,11 @@ async function recordAutoAttendance(nama, role, sourceLabel, caberawitId = '') {
         updateKaryawanDatalist();
         updateQuickQRCaberawitSelect();
         refreshFaceIDDataUI();
+        if (typeof populateRaportMuridSelect === 'function') populateRaportMuridSelect();
+    }
+
+    if (typeof syncPrivateRaportSnapshotIfTracked === 'function') {
+        syncPrivateRaportSnapshotIfTracked(nama);
     }
 
     updateStatCards();
@@ -5710,6 +5760,320 @@ let allRaportData = [];
 let filteredRaportData = [];
 let pendingDeleteRaportId = null;
 
+// --- PRIVATE RAPORT TOKEN & SCOPED SNAPSHOT SYNC ---
+const RAPORT_TOKEN_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+const RAPORT_LOCAL_SHARE_PREFIX = 'absensiku_raport_shared_';
+const lastSyncedPrivateRaportHash = new Map();
+let bulkPrivateRaportSyncTimer = null;
+
+function isValidPrivateRaportToken(raw) {
+    return /^[A-Za-z0-9_-]{12,64}$/.test(String(raw || '').trim());
+}
+
+function generateRaportPrivacyToken(length = 20) {
+    const chars = RAPORT_TOKEN_CHARSET;
+    const result = [];
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(length);
+        window.crypto.getRandomValues(bytes);
+        for (let i = 0; i < length; i++) {
+            result.push(chars[bytes[i] % chars.length]);
+        }
+    } else {
+        for (let i = 0; i < length; i++) {
+            result.push(chars[Math.floor(Math.random() * chars.length)]);
+        }
+    }
+    return result.join('');
+}
+
+function normalizeStudentNameKey(nama) {
+    return String(nama || '').trim().toLowerCase();
+}
+
+function getRaportPortalBaseUrl() {
+    const cleanPath = window.location.pathname.endsWith('/')
+        ? window.location.pathname
+        : window.location.pathname.replace(/[^/]*$/, '');
+    return `${window.location.origin}${cleanPath}raport.html`;
+}
+
+function ensureStudentRaportToken(nama, persistToCloud = true) {
+    const key = normalizeStudentNameKey(nama);
+    if (!key) return '';
+
+    const student = allKaryawanData.find(k => normalizeStudentNameKey(k.nama) === key);
+    if (student) {
+        if (isValidPrivateRaportToken(student.raportToken)) {
+            return student.raportToken;
+        }
+        // Check if an existing raport already assigned a token for this name
+        const existingFromRaport = allRaportData.find(r =>
+            normalizeStudentNameKey(r.nama) === key && isValidPrivateRaportToken(r.studentToken)
+        );
+        const token = existingFromRaport ? existingFromRaport.studentToken : generateRaportPrivacyToken();
+        student.raportToken = token;
+        saveKaryawanToLocalStorage();
+
+        if (persistToCloud && isFirebaseConnected && student.id) {
+            if (activeEngine === 'rtdb' && rtdb) {
+                rtdb.ref(`karyawan/${student.id}/raportToken`).set(token).catch(() => {});
+            } else if (activeEngine === 'firestore' && db) {
+                db.collection('karyawan').doc(student.id).update({ raportToken: token }).catch(() => {});
+            }
+        }
+        return token;
+    }
+
+    // Fallback: student exists only in raport records (not in karyawan master list)
+    const matchingRaports = allRaportData.filter(r => normalizeStudentNameKey(r.nama) === key);
+    const existingRaportToken = matchingRaports.find(r => isValidPrivateRaportToken(r.studentToken))?.studentToken;
+    if (existingRaportToken) return existingRaportToken;
+
+    const newToken = generateRaportPrivacyToken();
+    let changed = false;
+    matchingRaports.forEach(r => {
+        r.studentToken = newToken;
+        changed = true;
+        if (persistToCloud && isFirebaseConnected && r.id) {
+            if (activeEngine === 'rtdb' && rtdb) {
+                rtdb.ref(`raport/${r.id}/studentToken`).set(newToken).catch(() => {});
+            } else if (activeEngine === 'firestore' && db) {
+                db.collection('raport').doc(r.id).update({ studentToken: newToken }).catch(() => {});
+            }
+        }
+    });
+    if (changed) saveRaportToLocalStorage();
+    return newToken;
+}
+
+function buildPrivateRaportPayload(nama, token) {
+    const key = normalizeStudentNameKey(nama);
+    const student = allKaryawanData.find(k => normalizeStudentNameKey(k.nama) === key);
+    const studentRaports = allRaportData
+        .filter(r => normalizeStudentNameKey(r.nama) === key)
+        .sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0));
+
+    const studentAbsensi = allAbsensiData.filter(a => normalizeStudentNameKey(a.nama) === key);
+    const hadir = studentAbsensi.filter(a => a.status === 'Hadir').length;
+    const izin = studentAbsensi.filter(a => a.status === 'Izin').length;
+    const sakit = studentAbsensi.filter(a => a.status === 'Sakit').length;
+    const alpa = studentAbsensi.filter(a => a.status === 'Alpa').length;
+    const total = hadir + izin + sakit + alpa;
+    const persen = total > 0 ? Math.round((hadir / total) * 100) : 100;
+
+    const sanitizedRaports = {};
+    studentRaports.forEach(r => {
+        if (!r || !r.id) return;
+        sanitizedRaports[r.id] = {
+            id: r.id,
+            nama: r.nama || '',
+            kelas: r.kelas || (student ? student.jabatan : '') || 'Caberawit',
+            periode: r.periode || '',
+            mapel: r.mapel || '',
+            kekurangan: r.kekurangan || '',
+            saran: r.saran || '',
+            predikat: r.predikat || 'Baik',
+            status: r.status || 'Draft',
+            catatan: r.catatan || '',
+            timestamp: Number(r.timestamp) || Date.now()
+        };
+    });
+
+    const displayName = student ? student.nama : (studentRaports[0]?.nama || nama);
+    const displayClass = (student && student.jabatan) ? student.jabatan : (studentRaports[0]?.kelas || 'Peserta Caberawit');
+
+    return {
+        token,
+        student: {
+            nama: displayName,
+            kelas: displayClass
+        },
+        attendance: { hadir, izin, sakit, alpa, total, persen },
+        raports: sanitizedRaports,
+        updatedAt: Date.now()
+    };
+}
+
+function writeLocalScopedRaportSnapshot(token, payload) {
+    try {
+        localStorage.setItem(`${RAPORT_LOCAL_SHARE_PREFIX}${token}`, JSON.stringify(payload));
+    } catch (e) {}
+}
+
+function syncPrivateRaportSnapshot(nama, force = false) {
+    const key = normalizeStudentNameKey(nama);
+    if (!key) return '';
+
+    const token = ensureStudentRaportToken(nama, true);
+    if (!isValidPrivateRaportToken(token)) return '';
+
+    const payload = buildPrivateRaportPayload(nama, token);
+    const fingerprint = JSON.stringify({
+        student: payload.student,
+        attendance: payload.attendance,
+        raports: payload.raports
+    });
+
+    writeLocalScopedRaportSnapshot(token, payload);
+
+    if (!force && lastSyncedPrivateRaportHash.get(token) === fingerprint) {
+        return token;
+    }
+
+    lastSyncedPrivateRaportHash.set(token, fingerprint);
+
+    if (isFirebaseConnected) {
+        if (activeEngine === 'rtdb' && rtdb) {
+            rtdb.ref(`raport_shared/${token}`).set(payload).catch(e => console.warn('Sync raport_shared RTDB:', e));
+        } else if (activeEngine === 'firestore' && db) {
+            db.collection('raport_shared').doc(token).set(payload).catch(e => console.warn('Sync raport_shared Firestore:', e));
+        }
+    }
+
+    return token;
+}
+
+function syncPrivateRaportSnapshotIfTracked(nama) {
+    const key = normalizeStudentNameKey(nama);
+    if (!key) return;
+    const student = allKaryawanData.find(k => normalizeStudentNameKey(k.nama) === key);
+    const hasToken = Boolean(student && isValidPrivateRaportToken(student.raportToken));
+    const hasRaport = allRaportData.some(r => normalizeStudentNameKey(r.nama) === key);
+    if (hasToken || hasRaport) {
+        syncPrivateRaportSnapshot(nama, false);
+    }
+}
+
+function deletePrivateRaportSnapshotByToken(token) {
+    if (!isValidPrivateRaportToken(token)) return;
+    lastSyncedPrivateRaportHash.delete(token);
+    try {
+        localStorage.removeItem(`${RAPORT_LOCAL_SHARE_PREFIX}${token}`);
+    } catch (e) {}
+
+    if (isFirebaseConnected) {
+        if (activeEngine === 'rtdb' && rtdb) {
+            rtdb.ref(`raport_shared/${token}`).remove().catch(() => {});
+        } else if (activeEngine === 'firestore' && db) {
+            db.collection('raport_shared').doc(token).delete().catch(() => {});
+        }
+    }
+}
+
+function clearAllLocalScopedRaportSnapshots() {
+    lastSyncedPrivateRaportHash.clear();
+    try {
+        const keysToRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(RAPORT_LOCAL_SHARE_PREFIX)) {
+                keysToRemove.push(k);
+            }
+        }
+        keysToRemove.forEach(k => localStorage.removeItem(k));
+    } catch (e) {}
+}
+
+function syncAllPrivateRaportSnapshots(force = false) {
+    const nameMap = new Map();
+    allKaryawanData.forEach(k => {
+        const key = normalizeStudentNameKey(k.nama);
+        if (key) nameMap.set(key, k.nama);
+    });
+    allRaportData.forEach(r => {
+        const key = normalizeStudentNameKey(r.nama);
+        if (key && !nameMap.has(key)) nameMap.set(key, r.nama);
+    });
+
+    nameMap.forEach((displayName) => {
+        syncPrivateRaportSnapshot(displayName, force);
+    });
+}
+
+function scheduleBulkPrivateRaportSnapshotsSync() {
+    if (bulkPrivateRaportSyncTimer) clearTimeout(bulkPrivateRaportSyncTimer);
+    bulkPrivateRaportSyncTimer = setTimeout(() => {
+        bulkPrivateRaportSyncTimer = null;
+        syncAllPrivateRaportSnapshots(false);
+    }, 900);
+}
+
+function getPrivateRaportUrlForStudent(nama, raportId = '') {
+    const token = syncPrivateRaportSnapshot(nama, false);
+    if (!token) return '';
+    const params = new URLSearchParams();
+    params.set('t', token);
+    if (raportId) params.set('r', raportId);
+    return `${getRaportPortalBaseUrl()}?${params.toString()}`;
+}
+
+function resetStudentRaportToken(nama) {
+    const key = normalizeStudentNameKey(nama);
+    if (!key) return '';
+
+    const student = allKaryawanData.find(k => normalizeStudentNameKey(k.nama) === key);
+    const matchingRaports = allRaportData.filter(r => normalizeStudentNameKey(r.nama) === key);
+    const oldToken = (student && isValidPrivateRaportToken(student.raportToken))
+        ? student.raportToken
+        : (matchingRaports.find(r => isValidPrivateRaportToken(r.studentToken))?.studentToken || '');
+
+    if (oldToken) {
+        deletePrivateRaportSnapshotByToken(oldToken);
+    }
+
+    const newToken = generateRaportPrivacyToken();
+
+    if (student) {
+        student.raportToken = newToken;
+        saveKaryawanToLocalStorage();
+        if (isFirebaseConnected && student.id) {
+            if (activeEngine === 'rtdb' && rtdb) {
+                rtdb.ref(`karyawan/${student.id}/raportToken`).set(newToken).catch(() => {});
+            } else if (activeEngine === 'firestore' && db) {
+                db.collection('karyawan').doc(student.id).update({ raportToken: newToken }).catch(() => {});
+            }
+        }
+    }
+
+    if (matchingRaports.length > 0) {
+        matchingRaports.forEach(r => {
+            r.studentToken = newToken;
+            if (isFirebaseConnected && r.id) {
+                if (activeEngine === 'rtdb' && rtdb) {
+                    rtdb.ref(`raport/${r.id}/studentToken`).set(newToken).catch(() => {});
+                } else if (activeEngine === 'firestore' && db) {
+                    db.collection('raport').doc(r.id).update({ studentToken: newToken }).catch(() => {});
+                }
+            }
+        });
+        saveRaportToLocalStorage();
+    }
+
+    syncPrivateRaportSnapshot(nama, true);
+    return newToken;
+}
+
+function confirmResetStudentRaportLink(raportId = '', studentId = '') {
+    let targetName = '';
+    if (raportId) {
+        const item = allRaportData.find(r => r.id === raportId);
+        targetName = item ? item.nama : '';
+    } else if (studentId) {
+        const student = allKaryawanData.find(k => k.id === studentId);
+        targetName = student ? student.nama : '';
+    }
+    if (!targetName) return;
+
+    if (!confirm(`Reset tautan privat untuk ananda "${targetName}"?\n\nTautan lama yang pernah dikirim tidak akan bisa dibuka lagi.`)) {
+        return;
+    }
+
+    resetStudentRaportToken(targetName);
+    if (raportId) viewRaportDetail(raportId);
+    showToast(`Link privat "${targetName}" diperbarui! Link lama telah dinonaktifkan.`, 'success');
+}
+
 // --- INITIALIZATION & DATA PERSISTENCE ---
 
 function initRaportModule() {
@@ -5721,6 +6085,7 @@ function initRaportModule() {
     }
     populateRaportMuridSelect();
     renderRaportData();
+    scheduleBulkPrivateRaportSnapshotsSync();
 }
 
 function loadRaportFromLocalStorage() {
@@ -5784,8 +6149,10 @@ function setupRaportRtdbListener() {
             allRaportData = [];
         }
         saveRaportToLocalStorage();
+        populateRaportMuridSelect();
         renderRaportData();
         refreshCaberawitDetailIfOpen();
+        scheduleBulkPrivateRaportSnapshotsSync();
     });
 }
 
@@ -5802,8 +6169,10 @@ function setupRaportFirestoreListener() {
             allRaportData = [];
         }
         saveRaportToLocalStorage();
+        populateRaportMuridSelect();
         renderRaportData();
         refreshCaberawitDetailIfOpen();
+        scheduleBulkPrivateRaportSnapshotsSync();
     });
 }
 
@@ -5811,41 +6180,68 @@ function setupRaportFirestoreListener() {
 
 function populateRaportMuridSelect() {
     const select = document.getElementById('raport-nama');
-    if (!select) return;
+    if (select) {
+        const currentVal = select.value;
+        select.innerHTML = '<option value="">— Pilih Caberawit —</option>';
 
-    const currentVal = select.value;
-    select.innerHTML = '<option value="">— Pilih Caberawit —</option>';
+        if (allKaryawanData && allKaryawanData.length > 0) {
+            allKaryawanData.forEach(item => {
+                const opt = document.createElement('option');
+                opt.value = item.nama;
+                opt.textContent = `${item.nama} (${item.jabatan || 'Caberawit'})`;
+                opt.dataset.kelas = item.jabatan || '';
+                opt.dataset.telepon = item.telepon || '';
+                select.appendChild(opt);
+            });
+        }
 
-    if (allKaryawanData && allKaryawanData.length > 0) {
-        allKaryawanData.forEach(item => {
-            const opt = document.createElement('option');
-            opt.value = item.nama;
-            opt.textContent = `${item.nama} (${item.jabatan || 'Caberawit'})`;
-            opt.dataset.kelas = item.jabatan || '';
-            opt.dataset.telepon = item.telepon || '';
-            select.appendChild(opt);
-        });
-    }
+        if (currentVal) select.value = currentVal;
 
-    if (currentVal) select.value = currentVal;
-
-    // Listener auto-select kelas saat nama murid dipilih
-    select.onchange = function() {
-        const selectedOpt = select.options[select.selectedIndex];
-        if (selectedOpt && selectedOpt.dataset.kelas) {
-            const kelasInput = document.getElementById('raport-kelas');
-            if (kelasInput) {
-                const kVal = selectedOpt.dataset.kelas;
-                for (let i = 0; i < kelasInput.options.length; i++) {
-                    if (kelasInput.options[i].value.toLowerCase().includes(kVal.toLowerCase()) || 
-                        kVal.toLowerCase().includes(kelasInput.options[i].value.toLowerCase())) {
-                        kelasInput.selectedIndex = i;
-                        break;
+        // Listener auto-select kelas saat nama murid dipilih
+        select.onchange = function() {
+            const selectedOpt = select.options[select.selectedIndex];
+            if (selectedOpt && selectedOpt.dataset.kelas) {
+                const kelasInput = document.getElementById('raport-kelas');
+                if (kelasInput) {
+                    const kVal = selectedOpt.dataset.kelas;
+                    for (let i = 0; i < kelasInput.options.length; i++) {
+                        if (kelasInput.options[i].value.toLowerCase().includes(kVal.toLowerCase()) ||
+                            kVal.toLowerCase().includes(kelasInput.options[i].value.toLowerCase())) {
+                            kelasInput.selectedIndex = i;
+                            break;
+                        }
                     }
                 }
             }
+        };
+    }
+
+    // Populate private link banner selector (all registered + raport students)
+    const shareSelect = document.getElementById('raport-share-student-select');
+    if (shareSelect) {
+        const curShareVal = shareSelect.value;
+        const nameMap = new Map();
+        (allKaryawanData || []).forEach(k => {
+            const clean = (k.nama || '').trim();
+            if (clean) nameMap.set(clean.toLowerCase(), clean);
+        });
+        (allRaportData || []).forEach(r => {
+            const clean = (r.nama || '').trim();
+            if (clean && !nameMap.has(clean.toLowerCase())) nameMap.set(clean.toLowerCase(), clean);
+        });
+
+        const sortedNames = Array.from(nameMap.values()).sort((a, b) => a.localeCompare(b));
+        shareSelect.innerHTML = '<option value="">— Pilih Murid —</option>';
+        sortedNames.forEach(nama => {
+            const opt = document.createElement('option');
+            opt.value = nama;
+            opt.textContent = nama;
+            shareSelect.appendChild(opt);
+        });
+        if (curShareVal && sortedNames.includes(curShareVal)) {
+            shareSelect.value = curShareVal;
         }
-    };
+    }
 }
 
 // --- MODAL & FORM OPERATIONS ---
@@ -5913,9 +6309,11 @@ async function handleSubmitRaport(event) {
         return;
     }
 
-    // Cari telepon wali murid jika ada
+    // Cari telepon wali murid jika ada & pastikan token privasi santri tersedia
     const studentInfo = allKaryawanData.find(k => k.nama.toLowerCase() === nama.toLowerCase());
     const teleponWali = studentInfo ? (studentInfo.telepon || '') : '';
+    const studentToken = ensureStudentRaportToken(nama, true);
+    const prevItem = editId ? allRaportData.find(r => r.id === editId) : null;
 
     const id = editId || `raport-${Date.now()}`;
     const raportItem = {
@@ -5930,8 +6328,9 @@ async function handleSubmitRaport(event) {
         status,
         catatan,
         teleponWali,
+        studentToken,
         updatedAt: new Date().toISOString(),
-        timestamp: editId ? (allRaportData.find(r => r.id === editId)?.timestamp || Date.now()) : Date.now()
+        timestamp: prevItem ? (prevItem.timestamp || Date.now()) : Date.now()
     };
 
     // Simpan ke Firebase jika online
@@ -5952,6 +6351,11 @@ async function handleSubmitRaport(event) {
     }
 
     saveRaportToLocalStorage();
+    syncPrivateRaportSnapshot(nama, true);
+    if (prevItem && normalizeStudentNameKey(prevItem.nama) !== normalizeStudentNameKey(nama)) {
+        syncPrivateRaportSnapshot(prevItem.nama, true);
+    }
+    populateRaportMuridSelect();
     LivewireEngine.highlightRow(id);
     closeModal('modal-raport');
     renderRaportData();
@@ -5967,6 +6371,7 @@ function confirmDeleteRaport(id) {
 async function executeDeleteRaport() {
     if (!pendingDeleteRaportId) return;
     const id = pendingDeleteRaportId;
+    const targetItem = allRaportData.find(r => r.id === id);
 
     await LivewireEngine.animateRowDelete('#raport-row-' + id);
 
@@ -5980,6 +6385,10 @@ async function executeDeleteRaport() {
 
     allRaportData = allRaportData.filter(r => r.id !== id);
     saveRaportToLocalStorage();
+    if (targetItem && targetItem.nama) {
+        syncPrivateRaportSnapshot(targetItem.nama, true);
+    }
+    populateRaportMuridSelect();
     pendingDeleteRaportId = null;
     closeModal('modal-delete-raport');
     renderRaportData();
@@ -6126,12 +6535,16 @@ function renderRaportTableBody() {
                         class="p-1.5 rounded-lg hover:bg-violet-50 text-surface-400 hover:text-violet-600 transition-colors" title="Lihat & Bagikan Raport">
                         <i class="fa-solid fa-eye text-xs"></i>
                     </button>
+                    <button onclick="copyRaportLink('${item.id}')"
+                        class="p-1.5 rounded-lg hover:bg-violet-50 text-surface-400 hover:text-violet-700 transition-colors" title="Salin Link Privat (Khusus Murid Ini)">
+                        <i class="fa-solid fa-link text-xs"></i>
+                    </button>
                     <button onclick="downloadSingleRaport('${item.id}')"
                         class="p-1.5 rounded-lg hover:bg-emerald-50 text-surface-400 hover:text-emerald-600 transition-colors" title="Download / Cetak PDF">
                         <i class="fa-solid fa-download text-xs"></i>
                     </button>
                     <button onclick="sendRaportToWhatsApp('${item.id}')"
-                        class="p-1.5 rounded-lg hover:bg-emerald-50 text-surface-400 hover:text-emerald-600 transition-colors" title="Kirim ke WhatsApp Wali">
+                        class="p-1.5 rounded-lg hover:bg-emerald-50 text-surface-400 hover:text-emerald-600 transition-colors" title="Kirim Link Privat ke WhatsApp Wali">
                         <i class="fa-brands fa-whatsapp text-xs"></i>
                     </button>
                     <button onclick="openEditRaportModal('${item.id}')"
@@ -6174,9 +6587,12 @@ function renderRaportTableBody() {
                     </div>
                 </div>
 
-                <div class="flex items-center justify-end gap-1.5 pt-1">
+                <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1">
                     <button onclick="viewRaportDetail('${item.id}')" class="px-2.5 py-1.5 bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-semibold rounded-lg transition-all">
                         <i class="fa-solid fa-eye mr-1"></i> Detail
+                    </button>
+                    <button onclick="copyRaportLink('${item.id}')" class="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold rounded-lg transition-all" title="Salin Link Privat">
+                        <i class="fa-solid fa-link mr-1"></i> Link
                     </button>
                     <button onclick="downloadSingleRaport('${item.id}')" class="px-2.5 py-1.5 bg-surface-100 hover:bg-surface-200 text-surface-700 text-xs font-semibold rounded-lg transition-all">
                         <i class="fa-solid fa-download mr-1"></i> PDF
@@ -6214,7 +6630,8 @@ function viewRaportDetail(id) {
     const content = document.getElementById('raport-detail-content');
     if (!content) return;
 
-    const portalUrl = `${window.location.origin}${window.location.pathname.replace('index.html', '')}raport.html?id=${item.id}`;
+    const studentToken = syncPrivateRaportSnapshot(item.nama, false);
+    const portalUrl = getPrivateRaportUrlForStudent(item.nama, item.id);
 
     content.innerHTML = `
         <!-- Header Siswa -->
@@ -6272,15 +6689,29 @@ function viewRaportDetail(id) {
         </div>
         ` : ''}
 
-        <!-- Link Portal Orang Tua -->
-        <div class="p-3 rounded-xl bg-violet-50/60 border border-violet-100 flex items-center justify-between gap-2">
-            <div class="min-w-0">
-                <p class="text-[11px] font-bold text-violet-900">Tautan Akses Orang Tua (Read-Only):</p>
-                <p class="text-[10px] text-violet-600/80 truncate font-mono">${portalUrl}</p>
+        <!-- Link Portal Privat Orang Tua -->
+        <div class="p-3.5 rounded-xl bg-violet-50/70 border border-violet-200/80 space-y-2.5">
+            <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                    <div class="flex items-center gap-1.5">
+                        <i class="fa-solid fa-shield-halved text-emerald-600 text-xs"></i>
+                        <p class="text-[11px] font-bold text-violet-900">Tautan Privat (Hanya Ananda ${escapeHtml(item.nama)}):</p>
+                    </div>
+                    <p class="text-[10px] text-violet-700/80 truncate font-mono mt-0.5">${escapeHtml(portalUrl)}</p>
+                    <p class="text-[10px] text-surface-500 mt-0.5">Kode Akses: <span class="font-mono font-semibold text-surface-700">${escapeHtml(studentToken)}</span></p>
+                </div>
             </div>
-            <button onclick="copyRaportLink('${item.id}')" class="px-2.5 py-1.5 bg-white hover:bg-violet-100 text-violet-700 text-[11px] font-semibold rounded-lg border border-violet-200 shrink-0">
-                <i class="fa-solid fa-copy mr-1"></i> Salin
-            </button>
+            <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button" onclick="copyRaportLink('${item.id}')" class="px-2.5 py-1.5 bg-white hover:bg-violet-100 text-violet-700 text-[11px] font-semibold rounded-lg border border-violet-200 shrink-0 transition-all">
+                    <i class="fa-solid fa-copy mr-1"></i> Salin Link Privat
+                </button>
+                <a href="${escapeHtml(portalUrl)}" target="_blank" class="px-2.5 py-1.5 bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-semibold rounded-lg shrink-0 transition-all">
+                    <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i> Pratinjau
+                </a>
+                <button type="button" onclick="confirmResetStudentRaportLink('${item.id}')" class="px-2.5 py-1.5 bg-white hover:bg-rose-50 text-rose-600 text-[11px] font-semibold rounded-lg border border-rose-200 shrink-0 transition-all" title="Nonaktifkan link lama dan buat token privasi baru">
+                    <i class="fa-solid fa-rotate mr-1"></i> Reset Link
+                </button>
+            </div>
         </div>
     `;
 
@@ -6303,7 +6734,7 @@ function sendRaportToWhatsApp(id) {
         phone = '62' + phone.substring(1);
     }
 
-    const portalUrl = `${window.location.origin}${window.location.pathname.replace('index.html', '')}raport.html?id=${item.id}`;
+    const portalUrl = getPrivateRaportUrlForStudent(item.nama, item.id);
 
     const text = `Assalamu'alaikum Warahmatullahi Wabarakatuh.
 Yth. Bapak/Ibu Wali dari Ananda *${item.nama}*,
@@ -6322,8 +6753,9 @@ _${item.kekurangan}_
 _${item.saran || 'Mohon dibantu latihan rutin di rumah.'}_
 ${item.catatan ? `\n📝 *Catatan Guru:* ${item.catatan}` : ''}
 
-Bapak/Ibu dapat melihat lembar raport digital resmi & mengunduh PDF melalui tautan:
+Bapak/Ibu dapat melihat lembar raport digital resmi & mengunduh PDF melalui tautan privat berikut:
 🔗 ${portalUrl}
+🔒 _Tautan ini bersifat pribadi khusus untuk Ananda ${item.nama} dan tidak menampilkan data santri lainnya._
 
 Alhamdulillah Jazakumullahu Khoiro atas kerja sama dan perhatiannya.
 Wassalamu'alaikum Warahmatullahi Wabarakatuh.`;
@@ -6337,7 +6769,7 @@ function downloadSingleRaport(id) {
     const item = allRaportData.find(r => r.id === id);
     if (!item) return;
 
-    const portalUrl = `${window.location.origin}${window.location.pathname.replace('index.html', '')}raport.html?id=${item.id}`;
+    const portalUrl = getPrivateRaportUrlForStudent(item.nama, item.id);
     const dateFormatted = new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
 
     const printWin = window.open('', '_blank');
@@ -6508,16 +6940,60 @@ function downloadAllRaportPDF() {
     setTimeout(() => printWin.print(), 500);
 }
 
-function copyRaportLink(id) {
-    let url = `${window.location.origin}${window.location.pathname.replace('index.html', '')}raport.html`;
-    if (id) {
-        url += `?id=${id}`;
-    }
+function copyTextWithFallback(url, successMsg) {
     navigator.clipboard.writeText(url).then(() => {
-        showToast('Tautan portal orang tua berhasil disalin ke clipboard!', 'success');
+        showToast(successMsg, 'success');
     }).catch(() => {
-        prompt('Salin tautan ini:', url);
+        prompt('Salin tautan privat ini:', url);
     });
+}
+
+function copyRaportLink(id) {
+    if (id) {
+        const item = allRaportData.find(r => r.id === id);
+        if (!item) {
+            showToast('Data raport tidak ditemukan.', 'error');
+            return;
+        }
+        const url = getPrivateRaportUrlForStudent(item.nama, item.id);
+        copyTextWithFallback(url, `Link privat raport ananda ${item.nama} berhasil disalin!`);
+        return;
+    }
+
+    copySelectedStudentRaportLink();
+}
+
+function copyRaportLinkForStudentName(nama, raportId = '') {
+    const cleanName = String(nama || '').trim();
+    if (!cleanName) {
+        showToast('Pilih nama murid terlebih dahulu untuk menyalin link privat.', 'warning');
+        return;
+    }
+    const url = getPrivateRaportUrlForStudent(cleanName, raportId);
+    copyTextWithFallback(url, `Link privat ananda ${cleanName} berhasil disalin! Penerima hanya dapat melihat raportnya sendiri.`);
+}
+
+function copySelectedStudentRaportLink() {
+    const selectEl = document.getElementById('raport-share-student-select');
+    const selectedName = selectEl ? selectEl.value.trim() : '';
+    if (!selectedName) {
+        showToast('Pilih nama murid di daftar terlebih dahulu agar link bersifat privat.', 'warning');
+        if (selectEl) selectEl.focus();
+        return;
+    }
+    copyRaportLinkForStudentName(selectedName);
+}
+
+function openSelectedStudentRaportPreview() {
+    const selectEl = document.getElementById('raport-share-student-select');
+    const selectedName = selectEl ? selectEl.value.trim() : '';
+    if (!selectedName) {
+        showToast('Pilih nama murid terlebih dahulu untuk membuka pratinjau link privat.', 'warning');
+        if (selectEl) selectEl.focus();
+        return;
+    }
+    const url = getPrivateRaportUrlForStudent(selectedName);
+    if (url) window.open(url, '_blank');
 }
 
 
@@ -6643,6 +7119,7 @@ function renderCurrentCaberawitDetail() {
     const btnEdit = document.getElementById('detail-btn-edit');
     const btnEditBio = document.getElementById('detail-btn-edit-bio');
     const btnAddRaport = document.getElementById('detail-btn-add-raport');
+    const btnShareRaport = document.getElementById('detail-btn-share-raport');
     const hasFace = hasValidFaceData(user);
     if (btnFace) {
         btnFace.onclick = () => openFaceEnrollForUser(user.id);
@@ -6655,6 +7132,7 @@ function renderCurrentCaberawitDetail() {
     if (btnEdit) btnEdit.onclick = () => openEditKaryawanModal(user.id);
     if (btnEditBio) btnEditBio.onclick = () => openEditKaryawanModal(user.id);
     if (btnAddRaport) btnAddRaport.onclick = () => openAddRaportForUser(user.nama);
+    if (btnShareRaport) btnShareRaport.onclick = () => copyRaportLinkForStudentName(user.nama);
 
     renderDetailBiodata(user);
     renderDetailAttendance(user);
@@ -6933,13 +7411,16 @@ function renderDetailRaport(user) {
                     <p class="text-[11px] text-surface-400 mt-0.5">Periode: ${formatPeriode(r.periode)} • ${escapeHtml(r.kelas || user.jabatan || '-')}</p>
                 </div>
                 <div class="flex items-center gap-1">
-                    <button type="button" onclick="viewRaportDetail('${r.id}')" class="p-1.5 rounded-lg hover:bg-violet-100 text-surface-500 hover:text-violet-700 transition-colors" title="Lihat Raport">
+                    <button type="button" onclick="viewRaportDetail('${r.id}')" class="p-1.5 rounded-lg hover:bg-violet-100 text-surface-500 hover:text-violet-700 transition-colors" title="Lihat & Bagikan Raport">
                         <i class="fa-solid fa-eye text-xs"></i>
+                    </button>
+                    <button type="button" onclick="copyRaportLink('${r.id}')" class="p-1.5 rounded-lg hover:bg-indigo-100 text-surface-500 hover:text-indigo-700 transition-colors" title="Salin Link Privat">
+                        <i class="fa-solid fa-link text-xs"></i>
                     </button>
                     <button type="button" onclick="downloadSingleRaport('${r.id}')" class="p-1.5 rounded-lg hover:bg-emerald-100 text-surface-500 hover:text-emerald-700 transition-colors" title="Cetak PDF">
                         <i class="fa-solid fa-download text-xs"></i>
                     </button>
-                    <button type="button" onclick="sendRaportToWhatsApp('${r.id}')" class="p-1.5 rounded-lg hover:bg-emerald-100 text-surface-500 hover:text-emerald-700 transition-colors" title="Kirim WA">
+                    <button type="button" onclick="sendRaportToWhatsApp('${r.id}')" class="p-1.5 rounded-lg hover:bg-emerald-100 text-surface-500 hover:text-emerald-700 transition-colors" title="Kirim Link Privat ke WA">
                         <i class="fa-brands fa-whatsapp text-xs"></i>
                     </button>
                     <button type="button" onclick="openEditRaportModal('${r.id}')" class="p-1.5 rounded-lg hover:bg-blue-100 text-surface-500 hover:text-blue-700 transition-colors" title="Edit Raport">
